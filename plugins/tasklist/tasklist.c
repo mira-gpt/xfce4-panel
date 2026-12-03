@@ -27,6 +27,7 @@
 #include <libxfce4panel/libxfce4panel.h>
 
 #include "tasklist-widget.h"
+#include "tasklist-pins.h"
 #include "tasklist-dialog_ui.h"
 
 
@@ -59,6 +60,7 @@ struct _TasklistPlugin
   /* the tasklist widget */
   GtkWidget     *tasklist;
   GtkWidget     *handle;
+  GtkWidget     *box;
 };
 
 
@@ -107,6 +109,7 @@ tasklist_plugin_init (TasklistPlugin *plugin)
 
   /* create widgets */
   box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  plugin->box = box;
   gtk_container_add (GTK_CONTAINER (plugin), box);
   g_object_bind_property (G_OBJECT (plugin), "orientation",
                           G_OBJECT (box), "orientation",
@@ -164,6 +167,10 @@ tasklist_plugin_construct (XfcePanelPlugin *panel_plugin)
                          properties, FALSE);
 
   /* show the tasklist */
+  GtkWidget *pins = tasklist_pins_new (panel_plugin);
+  gtk_box_pack_start (GTK_BOX (plugin->box), pins, FALSE, FALSE, 0);
+  gtk_box_reorder_child (GTK_BOX (plugin->box), pins, 1);
+  gtk_widget_show (pins);
   gtk_widget_show (plugin->tasklist);
 }
 

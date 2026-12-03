@@ -1,0 +1,765 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifdef HAVE_CONFIG_H
+#include <config.h>
+#endif
+
+#include <errno.h>
+#include <stdlib.h>
+#include <gio/gdesktopappinfo.h>
+#include <glib/gi18n.h>
+#include <glib/gstdio.h>
+#include <libwnck/libwnck.h>
+#include <common/panel-private.h>
+#include "tasklist-pins.h"
+
+typedef struct
+{
+  GtkWidget *box;
+  GPtrArray *items;
+  gchar *path;
+  WnckScreen *screen;
+} Pins;
+
+typedef struct
+{
+  Pins *pins;
+  gchar *id, *title, *target, *cwd;
+  gboolean terminal, autostart, link_opened;
+  gboolean restore_geometry;
+  gint x, y, width, height;
+  gint64 launching_until;
+  GSubprocess *process;
+  GDesktopAppInfo *application;
+  GtkWidget *button, *label;
+} Pin;
+
+static const GtkTargetEntry pin_drag[] = {{ "application/x-xfce-tasklist-pin", GTK_TARGET_SAME_APP, 0 }};
+
+static gboolean
+is_web (const gchar *text)
+{
+  g_autoptr (GUri) uri = g_uri_parse (text, G_URI_FLAGS_NONE, NULL);
+  return uri && g_uri_get_host (uri) && *g_uri_get_host (uri) && !g_uri_get_userinfo (uri)
+         && (g_str_equal (g_uri_get_scheme (uri), "https") || g_str_equal (g_uri_get_scheme (uri), "http"));
+}
+
+static GDesktopAppInfo *
+desktop_app (const gchar *id)
+{
+  if (!g_str_has_suffix (id, ".desktop") || !g_regex_match_simple ("^[A-Za-z0-9_.-]+[.]desktop$", id, 0, 0))
+    return NULL;
+  return g_desktop_app_info_new (id);
+}
+
+static gboolean
+is_local_exec (const gchar *target)
+{
+  return g_path_is_absolute (target) && g_file_test (target, G_FILE_TEST_IS_EXECUTABLE)
+         && !g_file_test (target, G_FILE_TEST_IS_DIR);
+}
+
+static GDesktopAppInfo *
+pin_app (Pin *pin)
+{
+  if (!g_path_is_absolute (pin->target))
+    return desktop_app (pin->target);
+
+  g_autofree gchar *target = realpath (pin->target, NULL);
+  if (!target)
+    return NULL;
+  GDesktopAppInfo *result = NULL;
+  GList *apps = g_app_info_get_all ();
+  for (GList *item = apps; item; item = item->next)
+    {
+      GAppInfo *app = item->data;
+      if (!G_IS_DESKTOP_APP_INFO (app))
+        continue;
+      const gchar *field = g_app_info_get_executable (app);
+      g_autofree gchar *executable = field ? g_find_program_in_path (field) : NULL;
+      g_autofree gchar *real = executable ? realpath (executable, NULL) : NULL;
+      if (g_strcmp0 (real, target) == 0)
+        {
+          result = G_DESKTOP_APP_INFO (g_object_ref (app));
+          break;
+        }
+    }
+  g_list_free_full (apps, g_object_unref);
+  return result;
+}
+
+static gchar *
+terminal_role (Pin *pin)
+{
+  return g_strconcat ("xfce-panel-pin-", pin->id, NULL);
+}
+
+static gchar **
+pin_argv (Pin *pin)
+{
+  GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+  if (pin->terminal)
+    {
+      g_ptr_array_add (argv, g_strdup ("xfce4-terminal"));
+      g_ptr_array_add (argv, g_strdup ("--disable-server"));
+      g_ptr_array_add (argv, g_strdup ("--dynamic-title-mode=none"));
+      g_autofree gchar *role = terminal_role (pin);
+      g_ptr_array_add (argv, g_strconcat ("--role=", role, NULL));
+      g_ptr_array_add (argv, g_strconcat ("--title=", pin->title, NULL));
+      g_ptr_array_add (argv, g_strconcat ("--working-directory=", pin->cwd, NULL));
+      if (*pin->target)
+        {
+          g_ptr_array_add (argv, g_strdup ("--execute"));
+          g_ptr_array_add (argv, g_strdup ("/bin/sh"));
+          g_ptr_array_add (argv, g_strdup ("-c"));
+          g_ptr_array_add (argv, g_strdup (pin->target));
+        }
+    }
+  else
+    {
+      gboolean web = is_web (pin->target);
+      if (!g_path_is_absolute (pin->target))
+        g_ptr_array_add (argv, g_strdup (web ? "gio" : "gtk-launch"));
+      if (web)
+        g_ptr_array_add (argv, g_strdup ("open"));
+      g_ptr_array_add (argv, g_strdup (pin->target));
+    }
+  g_ptr_array_add (argv, NULL);
+  return (gchar **) g_ptr_array_free (argv, FALSE);
+}
+
+static WnckWindow *
+pin_window (Pin *pin)
+{
+  if (!pin->pins->screen || (!pin->terminal && is_web (pin->target)))
+    return NULL;
+
+  GDesktopAppInfo *app = pin->application;
+  const gchar *pid = pin->process ? g_subprocess_get_identifier (pin->process) : NULL;
+  if (!pin->terminal && !app && !pid)
+    return NULL;
+  g_autofree gchar *role = pin->terminal ? terminal_role (pin) : NULL;
+  const gchar *id = app ? g_app_info_get_id (G_APP_INFO (app)) : NULL;
+  g_autofree gchar *fallback = id && g_str_has_suffix (id, ".desktop") ? g_strndup (id, strlen (id) - strlen (".desktop")) : NULL;
+  const gchar *expected = pin->terminal ? "Xfce4-terminal" : app ? g_desktop_app_info_get_startup_wm_class (app) : NULL;
+  if (!expected || !*expected)
+    expected = fallback;
+
+  WnckWindow *minimized = NULL;
+  for (GList *item = g_list_last (wnck_screen_get_windows_stacked (pin->pins->screen)); item; item = item->prev)
+    {
+      WnckWindow *window = item->data;
+      const gchar *klass = wnck_window_get_class_group_name (window);
+      const gchar *instance = wnck_window_get_class_instance_name (window);
+      if (!wnck_window_is_skip_tasklist (window)
+          && ((pid && wnck_window_get_pid (window) == g_ascii_strtoll (pid, NULL, 10))
+              || (expected && ((klass && g_ascii_strcasecmp (klass, expected) == 0)
+                               || (instance && g_ascii_strcasecmp (instance, expected) == 0))))
+          && (!role || g_strcmp0 (role, wnck_window_get_role (window)) == 0))
+        {
+          if (!wnck_window_is_minimized (window))
+            return window;
+          if (!minimized)
+            minimized = window;
+        }
+    }
+  return minimized;
+}
+
+static void
+refresh_pins (GtkWidget *box)
+{
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      WnckWindow *window = pin_window (pin);
+      gboolean minimized = window && wnck_window_is_minimized (window);
+      gtk_widget_set_visible (pin->label, pin->link_opened || window != NULL);
+      gtk_widget_set_opacity (pin->button, minimized ? 0.55 : 1.0);
+      atk_object_set_description (gtk_widget_get_accessible (pin->button), minimized ? _("Minimized") : "");
+      if (window && pin->launching_until > g_get_monotonic_time ())
+        {
+          pin->launching_until = 0;
+          wnck_window_set_geometry (window, WNCK_WINDOW_GRAVITY_STATIC,
+                                    WNCK_WINDOW_CHANGE_X | WNCK_WINDOW_CHANGE_Y
+                                    | WNCK_WINDOW_CHANGE_WIDTH | WNCK_WINDOW_CHANGE_HEIGHT,
+                                    pin->x, pin->y, pin->width, pin->height);
+        }
+    }
+}
+
+static void
+window_changed (WnckScreen *screen, WnckWindow *window, GtkWidget *box)
+{
+  refresh_pins (box);
+}
+
+static void
+window_state_changed (WnckWindow *window, WnckWindowState changed,
+                      WnckWindowState state, GtkWidget *box)
+{
+  if (changed & WNCK_WINDOW_STATE_MINIMIZED)
+    refresh_pins (box);
+}
+
+static void
+window_opened (WnckScreen *screen, WnckWindow *window, GtkWidget *box)
+{
+  g_signal_connect_object (window, "state-changed", G_CALLBACK (window_state_changed), box, 0);
+  refresh_pins (box);
+}
+
+static void
+watch_windows (GtkWidget *box, Pins *pins)
+{
+  if (pins->screen)
+    return;
+  pins->screen = panel_wnck_screen_get (panel_screen_get_number (gtk_widget_get_screen (box)));
+  if (pins->screen)
+    {
+      for (GList *item = wnck_screen_get_windows (pins->screen); item; item = item->next)
+        g_signal_connect_object (item->data, "state-changed", G_CALLBACK (window_state_changed), box, 0);
+      g_signal_connect_object (pins->screen, "window-opened", G_CALLBACK (window_opened), box, 0);
+      g_signal_connect_object (pins->screen, "window-closed", G_CALLBACK (window_changed), box, 0);
+      g_signal_connect_object (pins->screen, "active-window-changed", G_CALLBACK (window_changed), box, 0);
+    }
+  refresh_pins (box);
+}
+
+static void
+show_error (Pins *pins, const gchar *summary, const gchar *detail)
+{
+  GtkWidget *toplevel = gtk_widget_get_toplevel (pins->box);
+  GtkWidget *dialog = gtk_message_dialog_new (GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL,
+      GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", summary);
+  gtk_message_dialog_format_secondary_text (GTK_MESSAGE_DIALOG (dialog), "%s", detail);
+  g_signal_connect_swapped (dialog, "response", G_CALLBACK (gtk_widget_destroy), dialog);
+  gtk_widget_show (dialog);
+}
+
+static void
+launch_pin (GtkButton *button, Pin *pin)
+{
+  WnckWindow *window = pin_window (pin);
+  guint32 timestamp = gtk_get_current_event_time ();
+  if (window)
+    {
+      WnckWorkspace *workspace = wnck_window_get_workspace (window);
+      if (workspace && workspace != wnck_screen_get_active_workspace (pin->pins->screen))
+        wnck_workspace_activate (workspace, timestamp);
+      wnck_window_activate (window, timestamp);
+      return;
+    }
+
+  g_autoptr (GError) error = NULL;
+  gboolean web = !pin->terminal && is_web (pin->target);
+  gboolean started;
+  if (pin->restore_geometry && !web)
+    pin->launching_until = g_get_monotonic_time () + 15 * G_TIME_SPAN_SECOND;
+  if (pin->terminal || g_path_is_absolute (pin->target))
+    {
+      g_auto (GStrv) argv = pin_argv (pin);
+      g_clear_object (&pin->process);
+      pin->process = g_subprocess_newv ((const gchar *const *) argv, G_SUBPROCESS_FLAGS_NONE, &error);
+      started = pin->process != NULL;
+    }
+  else
+    {
+      GdkDisplay *display = gtk_widget_get_display (GTK_WIDGET (button));
+      g_autoptr (GdkAppLaunchContext) context = gdk_display_get_app_launch_context (display);
+      gdk_app_launch_context_set_timestamp (context, timestamp);
+      if (web)
+        started = g_app_info_launch_default_for_uri (pin->target, G_APP_LAUNCH_CONTEXT (context), &error);
+      else
+        {
+          g_autoptr (GDesktopAppInfo) app = desktop_app (pin->target);
+          started = app && g_app_info_launch (G_APP_INFO (app), NULL, G_APP_LAUNCH_CONTEXT (context), &error);
+        }
+    }
+  if (!started)
+    {
+      pin->launching_until = 0;
+      show_error (pin->pins, _("Could not open application"), error ? error->message : _("The application is no longer installed."));
+    }
+  else if (web)
+    {
+      for (guint i = 0; i < pin->pins->items->len; i++)
+        ((Pin *) g_ptr_array_index (pin->pins->items, i))->link_opened = FALSE;
+      pin->link_opened = TRUE;
+      refresh_pins (pin->pins->box);
+    }
+}
+
+static void
+append_exec_argument (GString *exec, const gchar *argument)
+{
+  if (exec->len)
+    g_string_append_c (exec, ' ');
+  g_string_append_c (exec, '"');
+  for (const gchar *c = argument; *c; c++)
+    {
+      if (*c == '%')
+        g_string_append_c (exec, '%');
+      if (strchr ("\"\\$`", *c))
+        g_string_append_c (exec, '\\');
+      g_string_append_c (exec, *c);
+    }
+  g_string_append_c (exec, '"');
+}
+
+static gboolean
+save_private (GKeyFile *file, const gchar *path, GError **error)
+{
+  gsize length;
+  g_autofree gchar *data = g_key_file_to_data (file, &length, error);
+  return data && g_file_set_contents_full (path, data, length, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
+}
+
+static gboolean
+set_autostart (Pin *pin, gboolean enabled, GError **error)
+{
+  g_autofree gchar *directory = g_build_filename (g_get_user_config_dir (), "autostart", NULL);
+  g_autofree gchar *name = g_strdup_printf ("xfce-panel-pin-%s.desktop", pin->id);
+  g_autofree gchar *path = g_build_filename (directory, name, NULL);
+  if (!enabled)
+    {
+      if (g_unlink (path) == 0 || errno == ENOENT)
+        return TRUE;
+    }
+  else if (g_mkdir_with_parents (directory, 0700) == 0)
+    {
+      g_autoptr (GKeyFile) file = g_key_file_new ();
+      g_autoptr (GString) exec = g_string_new (NULL);
+      g_auto (GStrv) argv = pin_argv (pin);
+      for (guint i = 0; argv[i]; i++)
+        append_exec_argument (exec, argv[i]);
+      g_key_file_set_string (file, "Desktop Entry", "Type", "Application");
+      g_key_file_set_string (file, "Desktop Entry", "Name", pin->title);
+      g_key_file_set_string (file, "Desktop Entry", "Exec", exec->str);
+      g_key_file_set_string (file, "Desktop Entry", "OnlyShowIn", "XFCE;");
+      return save_private (file, path, error);
+    }
+  g_set_error_literal (error, G_FILE_ERROR, g_file_error_from_errno (errno), g_strerror (errno));
+  return FALSE;
+}
+
+static void
+save_pins (Pins *pins)
+{
+  g_autoptr (GKeyFile) file = g_key_file_new ();
+  const gchar **order = g_new (const gchar *, pins->items->len + 1);
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      order[i] = pin->id;
+      g_key_file_set_string (file, pin->id, "title", pin->title);
+      g_key_file_set_string (file, pin->id, "target", pin->target);
+      g_key_file_set_string (file, pin->id, "cwd", pin->cwd);
+      g_key_file_set_boolean (file, pin->id, "terminal", pin->terminal);
+      g_key_file_set_boolean (file, pin->id, "autostart", pin->autostart);
+      if (pin->restore_geometry)
+        {
+          gint geometry[] = { pin->x, pin->y, pin->width, pin->height };
+          g_key_file_set_integer_list (file, pin->id, "geometry", geometry, G_N_ELEMENTS (geometry));
+        }
+    }
+  g_key_file_set_string_list (file, "Pins", "order", order, pins->items->len);
+  g_free (order);
+  g_autoptr (GError) error = NULL;
+  if (!save_private (file, pins->path, &error))
+    show_error (pins, _("Could not save pinned applications"), error->message);
+}
+
+static void
+pin_free (gpointer data)
+{
+  Pin *pin = data;
+  g_free (pin->id);
+  g_free (pin->title);
+  g_free (pin->target);
+  g_free (pin->cwd);
+  g_clear_object (&pin->process);
+  g_clear_object (&pin->application);
+  g_free (pin);
+}
+
+static void
+drop_pin (GtkWidget *widget, GdkDragContext *context, gint x, gint y,
+          GtkSelectionData *selection, guint info, guint time, Pin *target)
+{
+  GtkWidget *source = gtk_drag_get_source_widget (context);
+  guint from, to;
+  gboolean changed = FALSE;
+  GPtrArray *items = target->pins->items;
+  if (source && source != widget && gtk_widget_get_parent (source) == target->pins->box
+      && g_ptr_array_find (items, target, &to))
+    for (from = 0; from < items->len; from++)
+      if (((Pin *) g_ptr_array_index (items, from))->button == source)
+        {
+          gpointer moved = g_ptr_array_steal_index (items, from);
+          g_ptr_array_insert (items, to, moved);
+          gtk_box_reorder_child (GTK_BOX (target->pins->box), source, to);
+          save_pins (target->pins);
+          changed = TRUE;
+          break;
+        }
+  gtk_drag_finish (context, changed, FALSE, time);
+}
+
+static void
+drag_pin (GtkWidget *widget, GdkDragContext *context, GtkSelectionData *selection,
+          guint info, guint time, Pin *pin)
+{
+  gtk_selection_data_set (selection, gtk_selection_data_get_target (selection), 8,
+                          (const guchar *) pin->id, strlen (pin->id));
+}
+
+static void make_button (Pin *pin);
+
+static void
+style_button (GtkWidget *button)
+{
+  g_autoptr (GtkCssProvider) css = gtk_css_provider_new ();
+  gtk_css_provider_load_from_data (css, "button { min-height: 0; min-width: 0; padding: 0 4px; }", -1, NULL);
+  gtk_style_context_add_provider (gtk_widget_get_style_context (button), GTK_STYLE_PROVIDER (css),
+                                  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+}
+
+static GtkWidget *
+entry (GtkGrid *grid, gint row, const gchar *name, const gchar *value)
+{
+  GtkWidget *label = gtk_label_new_with_mnemonic (name);
+  GtkWidget *field = gtk_entry_new ();
+  gtk_label_set_xalign (GTK_LABEL (label), 0);
+  gtk_label_set_mnemonic_widget (GTK_LABEL (label), field);
+  gtk_entry_set_text (GTK_ENTRY (field), value);
+  gtk_entry_set_activates_default (GTK_ENTRY (field), TRUE);
+  gtk_widget_set_hexpand (field, TRUE);
+  g_object_set_data (G_OBJECT (field), "pin-row-label", label);
+  gtk_grid_attach (grid, label, 0, row, 1, 1);
+  gtk_grid_attach (grid, field, 1, row, 1, 1);
+  return field;
+}
+
+typedef struct
+{
+  Pin *old;
+  GtkWidget *binary, *command, *cwd, *enable, *metrics;
+  GtkSpinButton *x, *y, *width, *height;
+} PinDialog;
+
+static void
+toggle_field (GtkWidget *field, gboolean shown)
+{
+  gtk_widget_set_visible (field, shown);
+  gtk_widget_set_visible (g_object_get_data (G_OBJECT (field), "pin-row-label"), shown);
+}
+
+static void
+toggle_mode (GtkComboBox *mode, PinDialog *fields)
+{
+  gboolean terminal = gtk_combo_box_get_active (mode) == 1;
+  toggle_field (fields->binary, !terminal);
+  toggle_field (fields->command, terminal);
+  toggle_field (fields->cwd, terminal);
+}
+
+static GtkSpinButton *
+metric (GtkGrid *grid, gint col, const gchar *name, gint initial, gint minimum)
+{
+  GtkWidget *label = gtk_label_new_with_mnemonic (name);
+  GtkWidget *spin = gtk_spin_button_new_with_range (minimum, 32767, 1);
+  gtk_label_set_mnemonic_widget (GTK_LABEL (label), spin);
+  gtk_spin_button_set_value (GTK_SPIN_BUTTON (spin), initial);
+  gtk_grid_attach (grid, label, col, 0, 1, 1);
+  gtk_grid_attach (grid, spin, col, 1, 1, 1);
+  return GTK_SPIN_BUTTON (spin);
+}
+
+static void
+snapshot_geometry (GtkButton *button, PinDialog *fields)
+{
+  WnckWindow *window = pin_window (fields->old);
+  if (!window)
+    {
+      gtk_widget_set_sensitive (GTK_WIDGET (button), FALSE);
+      return;
+    }
+  gint x, y, width, height;
+  wnck_window_get_geometry (window, &x, &y, &width, &height);
+  gtk_spin_button_set_value (fields->x, x);
+  gtk_spin_button_set_value (fields->y, y);
+  gtk_spin_button_set_value (fields->width, width);
+  gtk_spin_button_set_value (fields->height, height);
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (fields->enable), TRUE);
+}
+
+static void
+edit_pin (Pins *pins, Pin *old)
+{
+  GtkWidget *toplevel = gtk_widget_get_toplevel (pins->box);
+  GtkWidget *dialog = gtk_dialog_new_with_buttons (old ? _("Edit pinned application") : _("New application"),
+      GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL, GTK_DIALOG_DESTROY_WITH_PARENT,
+      _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Save"), GTK_RESPONSE_ACCEPT, NULL);
+  GtkWidget *grid = gtk_grid_new ();
+  gtk_grid_set_row_spacing (GTK_GRID (grid), 8);
+  gtk_grid_set_column_spacing (GTK_GRID (grid), 12);
+  gtk_container_set_border_width (GTK_CONTAINER (grid), 12);
+  gtk_container_add (GTK_CONTAINER (gtk_dialog_get_content_area (GTK_DIALOG (dialog))), grid);
+  gtk_window_set_default_size (GTK_WINDOW (dialog), 480, -1);
+  gtk_dialog_set_default_response (GTK_DIALOG (dialog), GTK_RESPONSE_ACCEPT);
+  GtkWidget *mode = gtk_combo_box_text_new ();
+  gtk_combo_box_text_append_text (GTK_COMBO_BOX_TEXT (mode), _("Application (binary)"));
+  gtk_combo_box_text_append_text (GTK_COMBO_BOX_TEXT (mode), _("Terminal"));
+  gtk_combo_box_set_active (GTK_COMBO_BOX (mode), old && old->terminal ? 1 : 0);
+  gtk_widget_set_sensitive (mode, old == NULL);
+  GtkWidget *type_label = gtk_label_new_with_mnemonic (_("T_ype"));
+  gtk_label_set_xalign (GTK_LABEL (type_label), 0);
+  gtk_label_set_mnemonic_widget (GTK_LABEL (type_label), mode);
+  gtk_grid_attach (GTK_GRID (grid), type_label, 0, 0, 1, 1);
+  gtk_grid_attach (GTK_GRID (grid), mode, 1, 0, 1, 1);
+
+  PinDialog fields = { .old = old };
+  GtkWidget *title = entry (GTK_GRID (grid), 1, _("_Title"), old ? old->title : "");
+  fields.binary = entry (GTK_GRID (grid), 2, _("_Executable or desktop ID"), old && !old->terminal ? old->target : "");
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields.binary), _("/usr/bin/application or application.desktop"));
+  fields.command = entry (GTK_GRID (grid), 3, _("_Command"), old && old->terminal ? old->target : "");
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields.command), _("Empty uses your default shell"));
+  fields.cwd = entry (GTK_GRID (grid), 4, _("Working _directory"), old && old->terminal ? old->cwd : g_get_home_dir ());
+  g_signal_connect (mode, "changed", G_CALLBACK (toggle_mode), &fields);
+
+  fields.enable = gtk_check_button_new_with_mnemonic (_("Restore _window position and size"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (fields.enable), old && old->restore_geometry);
+  gtk_grid_attach (GTK_GRID (grid), fields.enable, 1, 5, 1, 1);
+  fields.metrics = gtk_grid_new ();
+  gtk_grid_set_column_spacing (GTK_GRID (fields.metrics), 6);
+  fields.x = metric (GTK_GRID (fields.metrics), 0, _("_X"), old ? old->x : 0, -32768);
+  fields.y = metric (GTK_GRID (fields.metrics), 1, _("_Y"), old ? old->y : 0, -32768);
+  fields.width = metric (GTK_GRID (fields.metrics), 2, _("_Width"), old && old->width ? old->width : 800, 1);
+  fields.height = metric (GTK_GRID (fields.metrics), 3, _("_Height"), old && old->height ? old->height : 600, 1);
+  gtk_grid_attach (GTK_GRID (grid), fields.metrics, 1, 6, 1, 1);
+  g_object_bind_property (fields.enable, "active", fields.metrics, "sensitive", G_BINDING_SYNC_CREATE);
+
+  if (old)
+    {
+      GtkWidget *snapshot = gtk_button_new_with_mnemonic (_("_Snapshot window metrics"));
+      gtk_widget_set_sensitive (snapshot, pin_window (old) != NULL);
+      gtk_grid_attach (GTK_GRID (grid), snapshot, 1, 7, 1, 1);
+      g_signal_connect (snapshot, "clicked", G_CALLBACK (snapshot_geometry), &fields);
+    }
+  GtkWidget *startup = gtk_check_button_new_with_mnemonic (_("Start at _login"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (startup), old && old->autostart);
+  gtk_grid_attach (GTK_GRID (grid), startup, 1, 8, 1, 1);
+  gtk_widget_show_all (dialog);
+  toggle_mode (GTK_COMBO_BOX (mode), &fields);
+
+  while (gtk_dialog_run (GTK_DIALOG (dialog)) == GTK_RESPONSE_ACCEPT)
+    {
+      g_autofree gchar *label = g_strdup (gtk_entry_get_text (GTK_ENTRY (title)));
+      gboolean terminal = gtk_combo_box_get_active (GTK_COMBO_BOX (mode)) == 1;
+      g_autofree gchar *value = g_strdup (gtk_entry_get_text (GTK_ENTRY (terminal ? fields.command : fields.binary)));
+      g_autofree gchar *directory = g_strdup (terminal ? gtk_entry_get_text (GTK_ENTRY (fields.cwd)) : "");
+      g_strstrip (label);
+      if (!terminal)
+        g_strstrip (value);
+      g_autoptr (GDesktopAppInfo) app = terminal ? NULL : desktop_app (value);
+      gboolean legacy_web = old && g_strcmp0 (old->target, value) == 0 && is_web (value);
+      if (!*label || (terminal ? !g_path_is_absolute (directory) : (!app && !is_local_exec (value) && !legacy_web)))
+        {
+          show_error (pins, _("Check the pinned application"), terminal ?
+              _("Enter a title and an absolute working directory.") : _("Enter a title and an executable path or installed desktop ID."));
+          continue;
+        }
+
+      g_autofree gchar *id = old ? g_strdup (old->id) : g_uuid_string_random ();
+      g_autoptr (GSubprocess) running = old && old->process && g_strcmp0 (old->target, value) == 0 ? g_object_ref (old->process) : NULL;
+      Pin next = { .pins = pins, .id = id, .title = label, .target = value, .cwd = directory,
+                   .terminal = terminal, .autostart = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (startup)),
+                   .restore_geometry = !legacy_web && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields.enable)),
+                   .x = gtk_spin_button_get_value_as_int (fields.x), .y = gtk_spin_button_get_value_as_int (fields.y),
+                   .width = gtk_spin_button_get_value_as_int (fields.width), .height = gtk_spin_button_get_value_as_int (fields.height) };
+      g_autoptr (GError) error = NULL;
+      if ((next.autostart || (old && old->autostart)) && !set_autostart (&next, next.autostart, &error))
+        {
+          show_error (pins, _("Could not update autostart"), error->message);
+          continue;
+        }
+      guint position = pins->items->len;
+      if (old && g_ptr_array_find (pins->items, old, &position))
+        {
+          gtk_widget_destroy (old->button);
+          g_ptr_array_remove_index (pins->items, position);
+        }
+      Pin *pin = g_new0 (Pin, 1);
+      *pin = next;
+      pin->id = g_steal_pointer (&id);
+      pin->title = g_steal_pointer (&label);
+      pin->target = g_steal_pointer (&value);
+      pin->cwd = g_steal_pointer (&directory);
+      pin->process = g_steal_pointer (&running);
+      g_ptr_array_insert (pins->items, position, pin);
+      make_button (pin);
+      gtk_box_reorder_child (GTK_BOX (pins->box), pin->button, position);
+      save_pins (pins);
+      refresh_pins (pins->box);
+      break;
+    }
+  gtk_widget_destroy (dialog);
+}
+
+static void
+remove_pin (Pin *pin)
+{
+  Pins *pins = pin->pins;
+  g_autoptr (GError) error = NULL;
+  if (pin->autostart && !set_autostart (pin, FALSE, &error))
+    {
+      show_error (pins, _("Could not remove autostart"), error->message);
+      return;
+    }
+  gtk_widget_destroy (pin->button);
+  g_ptr_array_remove (pins->items, pin);
+  save_pins (pins);
+}
+
+static void
+pin_action (GtkDialog *menu, gint response, Pin *pin)
+{
+  gtk_widget_destroy (GTK_WIDGET (menu));
+  if (response == GTK_RESPONSE_ACCEPT)
+    edit_pin (pin->pins, pin);
+  else if (response == GTK_RESPONSE_REJECT)
+    remove_pin (pin);
+}
+
+static gboolean
+pin_menu (GtkWidget *button, GdkEventButton *event, Pin *pin)
+{
+  if (event->button != GDK_BUTTON_SECONDARY)
+    return FALSE;
+  if (event->type == GDK_BUTTON_RELEASE)
+    {
+      GtkWidget *toplevel = gtk_widget_get_toplevel (button);
+      GtkWidget *menu = gtk_dialog_new_with_buttons (pin->title,
+          GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL, GTK_DIALOG_DESTROY_WITH_PARENT,
+          _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Remove pin"), GTK_RESPONSE_REJECT,
+          _("_Edit…"), GTK_RESPONSE_ACCEPT, NULL);
+      gtk_window_set_position (GTK_WINDOW (menu), GTK_WIN_POS_MOUSE);
+      gtk_dialog_set_default_response (GTK_DIALOG (menu), GTK_RESPONSE_ACCEPT);
+      g_signal_connect (menu, "response", G_CALLBACK (pin_action), pin);
+      g_signal_connect_object (button, "destroy", G_CALLBACK (gtk_widget_destroy), menu, G_CONNECT_SWAPPED);
+      gtk_widget_show_all (menu);
+    }
+  return TRUE;
+}
+
+static void
+make_button (Pin *pin)
+{
+  g_autoptr (GAppInfo) app = NULL;
+  if (!pin->terminal && !is_web (pin->target))
+    pin->application = pin_app (pin);
+  if (pin->terminal)
+    app = (GAppInfo *) desktop_app ("xfce4-terminal.desktop");
+  else if (is_web (pin->target))
+    app = g_app_info_get_default_for_uri_scheme (g_uri_peek_scheme (pin->target));
+  else
+    app = pin->application ? G_APP_INFO (g_object_ref (pin->application)) : NULL;
+  GIcon *icon = app ? g_app_info_get_icon (app) : NULL;
+  GtkWidget *image = icon ? gtk_image_new_from_gicon (icon, GTK_ICON_SIZE_BUTTON) :
+      gtk_image_new_from_icon_name (pin->terminal ? "utilities-terminal" : "application-x-executable", GTK_ICON_SIZE_BUTTON);
+  GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+  pin->button = gtk_button_new ();
+  pin->label = gtk_label_new (pin->title);
+  gtk_widget_set_no_show_all (pin->label, TRUE);
+  style_button (pin->button);
+  gtk_widget_set_tooltip_text (pin->button, pin->title);
+  atk_object_set_name (gtk_widget_get_accessible (pin->button), pin->title);
+  gtk_label_set_ellipsize (GTK_LABEL (pin->label), PANGO_ELLIPSIZE_END);
+  gtk_label_set_max_width_chars (GTK_LABEL (pin->label), 16);
+  gtk_container_add (GTK_CONTAINER (pin->button), row);
+  gtk_box_pack_start (GTK_BOX (row), image, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (row), pin->label, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (pin->pins->box), pin->button, FALSE, FALSE, 0);
+  gtk_drag_source_set (pin->button, GDK_BUTTON1_MASK, pin_drag, G_N_ELEMENTS (pin_drag), GDK_ACTION_MOVE);
+  gtk_drag_dest_set (pin->button, GTK_DEST_DEFAULT_ALL, pin_drag, G_N_ELEMENTS (pin_drag), GDK_ACTION_MOVE);
+  g_signal_connect (pin->button, "drag-data-get", G_CALLBACK (drag_pin), pin);
+  g_signal_connect (pin->button, "drag-data-received", G_CALLBACK (drop_pin), pin);
+  g_signal_connect (pin->button, "clicked", G_CALLBACK (launch_pin), pin);
+  g_signal_connect (pin->button, "button-press-event", G_CALLBACK (pin_menu), pin);
+  g_signal_connect (pin->button, "button-release-event", G_CALLBACK (pin_menu), pin);
+  gtk_widget_show_all (pin->button);
+}
+
+static void add_application (GtkButton *item, Pins *pins) { edit_pin (pins, NULL); }
+
+static void
+pins_free (gpointer data)
+{
+  Pins *pins = data;
+  g_ptr_array_unref (pins->items);
+  g_free (pins->path);
+  g_free (pins);
+}
+
+GtkWidget *
+tasklist_pins_new (XfcePanelPlugin *plugin)
+{
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  g_autofree gchar *location = xfce_panel_plugin_save_location (plugin, TRUE);
+  if (!location)
+    return box;
+  Pins *pins = g_new0 (Pins, 1);
+  pins->box = box;
+  pins->items = g_ptr_array_new_with_free_func (pin_free);
+  pins->path = g_strconcat (location, ".pins", NULL);
+  g_object_set_data_full (G_OBJECT (box), "tasklist-pins", pins, pins_free);
+  g_object_bind_property (G_OBJECT (plugin), "orientation", G_OBJECT (box), "orientation", G_BINDING_SYNC_CREATE);
+
+  g_autoptr (GKeyFile) file = g_key_file_new ();
+  if (g_key_file_load_from_file (file, pins->path, G_KEY_FILE_NONE, NULL))
+    {
+      g_auto (GStrv) order = g_key_file_get_string_list (file, "Pins", "order", NULL, NULL);
+      for (guint i = 0; order && order[i]; i++)
+        {
+          if (!g_uuid_string_is_valid (order[i]))
+            continue;
+          Pin *pin = g_new0 (Pin, 1);
+          pin->pins = pins;
+          pin->id = g_strdup (order[i]);
+          pin->title = g_key_file_get_string (file, order[i], "title", NULL);
+          pin->target = g_key_file_get_string (file, order[i], "target", NULL);
+          pin->cwd = g_key_file_get_string (file, order[i], "cwd", NULL);
+          pin->terminal = g_key_file_get_boolean (file, order[i], "terminal", NULL);
+          pin->autostart = g_key_file_get_boolean (file, order[i], "autostart", NULL);
+          gsize count = 0;
+          g_autofree gint *geometry = g_key_file_get_integer_list (file, order[i], "geometry", &count, NULL);
+          if (geometry && count == 4 && geometry[2] > 0 && geometry[3] > 0)
+            {
+              pin->restore_geometry = TRUE;
+              pin->x = geometry[0];
+              pin->y = geometry[1];
+              pin->width = geometry[2];
+              pin->height = geometry[3];
+            }
+          if (!pin->title || !pin->target || !pin->cwd)
+            {
+              pin_free (pin);
+              continue;
+            }
+          g_ptr_array_add (pins->items, pin);
+          make_button (pin);
+        }
+    }
+
+  GtkWidget *add = gtk_button_new_from_icon_name ("list-add-symbolic", GTK_ICON_SIZE_BUTTON);
+  style_button (add);
+  gtk_widget_set_tooltip_text (add, _("New application or terminal"));
+  atk_object_set_name (gtk_widget_get_accessible (add), _("New application or terminal"));
+  gtk_box_pack_end (GTK_BOX (box), add, FALSE, FALSE, 0);
+  g_signal_connect (add, "clicked", G_CALLBACK (add_application), pins);
+  g_signal_connect (box, "realize", G_CALLBACK (watch_windows), pins);
+  gtk_widget_show_all (add);
+  return box;
+}

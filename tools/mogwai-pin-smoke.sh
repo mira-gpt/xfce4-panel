@@ -1,0 +1,40 @@
+#!/bin/bash
+# Manual local smoke probe, not CI. Keeps XFCE and autostart state separate.
+set -euo pipefail
+ulimit -c 0
+if [[ $# != 1 || ! -x $1/bin/xfce4-panel ]]; then
+  printf 'Usage: bash %s BUILD_PREFIX\n' "$0" >&2
+  exit 2
+fi
+if [[ ${XFCE_PIN_TEST_ISOLATED:-0} != 1 ]]; then
+  stage=$(mktemp -d /tmp/xfce-pin-smoke.XXXXXX)
+  export XDG_CONFIG_HOME="$stage/config" XDG_CACHE_HOME="$stage/cache" XDG_DATA_HOME="$stage/data"
+  export XDG_RUNTIME_DIR="$stage/runtime" XFCE_PIN_TEST_ISOLATED=1 LC_ALL=C.UTF-8
+  mkdir -m 700 "$XDG_RUNTIME_DIR"
+  unset SESSION_MANAGER AT_SPI_BUS_ADDRESS NO_AT_BRIDGE
+  exec xvfb-run -a dbus-run-session -- bash "$0" "$1"
+fi
+
+panel="$1/bin/xfce4-panel"
+xfconf-query -c xfce4-panel -p /configver -n -t int -s 2
+xfconf-query -c xfce4-panel -p /panels -n -a -t int -s 1
+xfconf-query -c xfce4-panel -p /panels/panel-1/position -n -t string -s 'p=10;x=0;y=0'
+xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t uint -s 32
+xfconf-query -c xfce4-panel -p /panels/panel-1/length -n -t uint -s 100
+xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -n -a -t int -s 1
+xfconf-query -c xfce4-panel -p /plugins/plugin-1 -n -t string -s tasklist
+xfwm4 --compositor=off &
+wm=$!
+trap 'timeout 3 "$panel" --quit >/dev/null 2>&1 || :; kill "$wm" 2>/dev/null || :' EXIT
+for i in {1..30}; do
+  if wmctrl -m >/dev/null 2>&1; then break; fi
+  sleep .1
+done
+"$panel" --disable-wm-check &
+/usr/bin/python3 "$(dirname "$0")/mogwai-pin-smoke.py"
+grep -q '^Exec=.*--working-directory=/tmp' "$XDG_CONFIG_HOME"/autostart/xfce-panel-pin-*.desktop
+test "$(stat -c '%a' "$XDG_CONFIG_HOME"/autostart/xfce-panel-pin-*.desktop)" = 600
+timeout 3 "$panel" --quit
+wait "$!" || true
+"$panel" --disable-wm-check &
+/usr/bin/python3 "$(dirname "$0")/mogwai-pin-smoke.py" check-pin

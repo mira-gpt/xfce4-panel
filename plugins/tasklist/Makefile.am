@@ -16,6 +16,8 @@ libtasklist_built_sources = \
 libtasklist_la_SOURCES = \
 	$(libtasklist_built_sources) \
 	tasklist.c \
+	tasklist-pins.c \
+	tasklist-pins.h \
 	tasklist-widget.c \
 	tasklist-widget.h
 
@@ -26,6 +28,7 @@ libtasklist_la_CFLAGS = \
 	$(LIBXFCE4UTIL_CFLAGS) \
 	$(LIBXFCE4UI_CFLAGS) \
 	$(LIBWNCK_CFLAGS) \
+	$(GIO_UNIX_CFLAGS) \
 	$(LIBX11_CFLAGS) \
 	$(PLATFORM_CFLAGS)
 
@@ -44,6 +47,7 @@ libtasklist_la_LIBADD = \
 	$(LIBXFCE4UTIL_LIBS) \
 	$(LIBXFCE4UI_LIBS) \
 	$(LIBWNCK_LIBS) \
+	$(GIO_UNIX_LIBS) \
 	$(LIBX11_LIBS) -lXext \
 	$(XFCONF_LIBS)
 
