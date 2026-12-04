@@ -18,9 +18,13 @@ still use the taskbar and open existing pins while the editor is open.
 **Global → Show vertical dividers** adds a separator between pins, keeping
 each icon and title together. It is enabled by default and saved per
 LaunchPanel instance.
-**Global → Collapse on mouseout** keeps the icon visible and slides the
-running pin's title in on hover and out when the pointer leaves. It is
-off by default, so running titles remain visible unless you opt in.
+**Global → Collapse on mouseout** keeps the icons visible and slides the
+titles of running pins in together when the pointer enters this Window
+Buttons area, including over the regular task buttons. It slides them out
+when the pointer leaves. Pins without a running window stay icon-only.
+Starting a new app from a pin or switching workspaces also previews the
+titles briefly; it does not open them periodically.
+It is off by default, so running titles remain visible unless you opt in.
 An already collapsed pin briefly lights up when its window closes.
 **Global → Signal events (blink)** also highlights visible pins whose windows
 request attention. That option is off by default.

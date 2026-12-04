@@ -23,7 +23,8 @@ typedef struct
   GPtrArray *items;
   gchar *path;
   WnckScreen *screen;
-  gboolean show_dividers, collapse_on_mouseout, signal_events;
+  gboolean show_dividers, collapse_on_mouseout, signal_events, taskbar_hovered;
+  guint title_preview_timeout;
 } Pins;
 
 typedef struct
@@ -411,7 +412,7 @@ refresh_pin_visibility (Pins *pins)
 }
 
 static void
-workspace_changed (WnckScreen *screen, WnckWorkspace *workspace, GtkWidget *box)
+workspace_layout_changed (WnckScreen *screen, WnckWorkspace *workspace, GtkWidget *box)
 {
   Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
   refresh_pin_visibility (pins);
@@ -421,18 +422,110 @@ workspace_changed (WnckScreen *screen, WnckWorkspace *workspace, GtkWidget *box)
 static void
 update_pin_title (Pin *pin)
 {
-  gboolean hovered = (gtk_widget_get_state_flags (pin->button) & GTK_STATE_FLAG_PRELIGHT) != 0;
+  Pins *pins = pin->pins;
   GtkRevealer *revealer = GTK_REVEALER (pin->title_revealer);
-  gtk_revealer_set_transition_duration (revealer, pin->pins->collapse_on_mouseout ? 120 : 0);
+  gtk_revealer_set_transition_duration (revealer, pins->collapse_on_mouseout ? 120 : 0);
   gtk_revealer_set_reveal_child (revealer,
-                                 pin->title_available && (!pin->pins->collapse_on_mouseout || hovered));
+                                 pin->title_available
+                                 && (!pins->collapse_on_mouseout || pins->taskbar_hovered
+                                     || pins->title_preview_timeout));
 }
 
 static void
-pin_state_flags_changed (GtkWidget *button, GtkStateFlags previous, Pin *pin)
+update_all_pin_titles (Pins *pins)
 {
-  if ((previous ^ gtk_widget_get_state_flags (button)) & GTK_STATE_FLAG_PRELIGHT)
-    update_pin_title (pin);
+  for (guint i = 0; i < pins->items->len; i++)
+    update_pin_title (g_ptr_array_index (pins->items, i));
+}
+
+static gboolean
+end_title_preview (gpointer data)
+{
+  Pins *pins = data;
+  pins->title_preview_timeout = 0;
+  update_all_pin_titles (pins);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+cancel_title_preview (Pins *pins)
+{
+  if (pins->title_preview_timeout)
+    {
+      g_source_remove (pins->title_preview_timeout);
+      pins->title_preview_timeout = 0;
+    }
+}
+
+static void
+preview_pin_titles (Pins *pins)
+{
+  if (!pins->collapse_on_mouseout)
+    return;
+  cancel_title_preview (pins);
+  pins->title_preview_timeout = g_timeout_add (800, end_title_preview, pins);
+  update_all_pin_titles (pins);
+}
+
+static void
+workspace_changed (WnckScreen *screen, WnckWorkspace *workspace, GtkWidget *box)
+{
+  workspace_layout_changed (screen, workspace, box);
+  preview_pin_titles (g_object_get_data (G_OBJECT (box), "tasklist-pins"));
+}
+
+static void
+set_taskbar_hovered (Pins *pins, gboolean hovered)
+{
+  if (pins->taskbar_hovered == hovered)
+    return;
+  pins->taskbar_hovered = hovered;
+  if (pins->collapse_on_mouseout)
+    update_all_pin_titles (pins);
+}
+
+static void
+taskbar_pointer_position (GtkWidget *area, gdouble root_x, gdouble root_y, GtkWidget *box)
+{
+  GdkWindow *window = gtk_widget_get_window (area);
+  if (!window)
+    return;
+  GtkAllocation allocation;
+  gint x, y;
+  gtk_widget_get_allocation (area, &allocation);
+  gdk_window_get_origin (window, &x, &y);
+  if (!gtk_widget_get_has_window (area))
+    {
+      x += allocation.x;
+      y += allocation.y;
+    }
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  set_taskbar_hovered (pins, root_x >= x && root_x < x + allocation.width
+                            && root_y >= y && root_y < y + allocation.height);
+}
+
+static gboolean
+taskbar_crossing (GtkWidget *area, GdkEventCrossing *event, GtkWidget *box)
+{
+  if (event->mode == GDK_CROSSING_NORMAL)
+    taskbar_pointer_position (area, event->x_root, event->y_root, box);
+  return FALSE;
+}
+
+static gboolean
+taskbar_motion (GtkWidget *area, GdkEventMotion *event, GtkWidget *box)
+{
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  if (pins->collapse_on_mouseout && !pins->taskbar_hovered)
+    taskbar_pointer_position (area, event->x_root, event->y_root, box);
+  return FALSE;
+}
+
+static void
+taskbar_unmapped (GtkWidget *area, GtkWidget *box)
+{
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  set_taskbar_hovered (pins, FALSE);
 }
 
 static void
@@ -558,7 +651,7 @@ watch_windows (GtkWidget *box, Pins *pins)
       g_signal_connect_object (pins->screen, "window-closed", G_CALLBACK (window_closed), box, 0);
       g_signal_connect_object (pins->screen, "active-window-changed", G_CALLBACK (window_changed), box, 0);
       g_signal_connect_object (pins->screen, "active-workspace-changed", G_CALLBACK (workspace_changed), box, 0);
-      g_signal_connect_object (pins->screen, "workspace-destroyed", G_CALLBACK (workspace_changed), box, 0);
+      g_signal_connect_object (pins->screen, "workspace-destroyed", G_CALLBACK (workspace_layout_changed), box, 0);
     }
   refresh_pin_visibility (pins);
   refresh_pins (box);
@@ -698,12 +791,16 @@ launch_pin (GtkButton *button, Pin *pin)
       show_error (pin->pins, terminal ? _("Could not open terminal") : _("Could not open application"),
                   error ? error->message : _("The application is no longer installed."));
     }
-  else if (web)
+  else
     {
-      for (guint i = 0; i < pin->pins->items->len; i++)
-        ((Pin *) g_ptr_array_index (pin->pins->items, i))->link_opened = FALSE;
-      pin->link_opened = TRUE;
-      refresh_pins (pin->pins->box);
+      preview_pin_titles (pin->pins);
+      if (web)
+        {
+          for (guint i = 0; i < pin->pins->items->len; i++)
+            ((Pin *) g_ptr_array_index (pin->pins->items, i))->link_opened = FALSE;
+          pin->link_opened = TRUE;
+          refresh_pins (pin->pins->box);
+        }
     }
 }
 
@@ -1144,7 +1241,7 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (show_dividers), pins->show_dividers);
   GtkWidget *collapse_on_mouseout = gtk_check_button_new_with_mnemonic (_("Collapse on _mouseout"));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (collapse_on_mouseout), pins->collapse_on_mouseout);
-  gtk_widget_set_tooltip_text (collapse_on_mouseout, _("Show the titles of running pins only while the pointer is over them."));
+  gtk_widget_set_tooltip_text (collapse_on_mouseout, _("Show running pin titles together while the pointer is over the taskbar."));
   GtkWidget *signal_events = gtk_check_button_new_with_mnemonic (_("_Signal events (blink)"));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (signal_events), pins->signal_events);
   gtk_widget_set_tooltip_text (signal_events, _("Briefly highlight a pin when its window requests attention."));
@@ -1433,6 +1530,8 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
   make_button (pin);
   pins->show_dividers = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->show_dividers));
   pins->collapse_on_mouseout = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->collapse_on_mouseout));
+  if (!pins->collapse_on_mouseout)
+    cancel_title_preview (pins);
   pins->signal_events = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->signal_events));
   layout_pins (pins);
   save_pins (pins);
@@ -1566,7 +1665,6 @@ make_button (Pin *pin)
   g_signal_connect (pin->button, "clicked", G_CALLBACK (launch_pin), pin);
   g_signal_connect (pin->button, "button-press-event", G_CALLBACK (pin_menu), pin);
   g_signal_connect (pin->button, "button-release-event", G_CALLBACK (pin_menu), pin);
-  g_signal_connect (pin->button, "state-flags-changed", G_CALLBACK (pin_state_flags_changed), pin);
   gtk_widget_show_all (row);
 }
 
@@ -1670,6 +1768,7 @@ static void
 pins_free (gpointer data)
 {
   Pins *pins = data;
+  cancel_title_preview (pins);
   g_weak_ref_clear (&pins->tasklist);
   g_ptr_array_unref (pins->items);
   g_free (pins->path);
@@ -1677,7 +1776,7 @@ pins_free (gpointer data)
 }
 
 GtkWidget *
-tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist)
+tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist, GtkWidget *hover_area)
 {
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   g_autofree gchar *location = xfce_panel_plugin_save_location (plugin, TRUE);
@@ -1691,6 +1790,10 @@ tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist)
   pins->show_dividers = TRUE;
   g_object_set_data_full (G_OBJECT (box), "tasklist-pins", pins, pins_free);
   g_object_bind_property (G_OBJECT (plugin), "orientation", G_OBJECT (box), "orientation", G_BINDING_SYNC_CREATE);
+  g_signal_connect_object (hover_area, "enter-notify-event", G_CALLBACK (taskbar_crossing), box, 0);
+  g_signal_connect_object (hover_area, "leave-notify-event", G_CALLBACK (taskbar_crossing), box, 0);
+  g_signal_connect_object (hover_area, "motion-notify-event", G_CALLBACK (taskbar_motion), box, 0);
+  g_signal_connect_object (hover_area, "unmap", G_CALLBACK (taskbar_unmapped), box, 0);
 
   GtkWidget *add = gtk_button_new_from_icon_name ("list-add-symbolic", GTK_ICON_SIZE_BUTTON);
   style_button (add);

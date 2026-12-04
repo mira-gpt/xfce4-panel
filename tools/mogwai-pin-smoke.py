@@ -273,6 +273,22 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     for pin_name, window_title in (("Left app pin", "Left browser test"), ("Right app pin", "Right browser test")):
         click(pin_name, "push button")
         find(window_title, "frame")
+    open_pin_editor("true")
+    click(COLLAPSE_ON_MOUSEOUT, "check box")
+    click("Save", "push button")
+    subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+    time.sleep(.2)
+    pins = [find(title, "push button") for title in ("Left app pin", "Right app pin", "true")]
+    widths = [pin.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).width for pin in pins]
+    bounds = find(ADD_BUTTON, "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    subprocess.run(["xdotool", "mousemove", str(bounds.x + bounds.width // 2),
+                    str(bounds.y + bounds.height // 2)], check=True)
+    for index, (pin, width) in enumerate(zip(pins, widths)):
+        assert_pin_width(pin, width, index < 2)
+    open_pin_editor("true")
+    click(COLLAPSE_ON_MOUSEOUT, "check box")
+    click("Save", "push button")
+    print("Both running pins expanded together while the stopped pin stayed icon-only.")
     left_id = subprocess.check_output(["xdotool", "search", "--name", "^Left browser test$"], text=True).splitlines()[0]
     subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
     assert_pin_pulse(find("Left app pin", "push button"),
@@ -474,7 +490,7 @@ else:
 assert config_file().getboolean("LaunchPanel", "collapse-on-mouseout")
 subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
 assert_pin_width(button, closed_width, False)
-bounds = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+bounds = find("Panel smoke terminal", "toggle button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
 subprocess.run(["xdotool", "mousemove", str(bounds.x + bounds.width // 2),
                 str(bounds.y + bounds.height // 2)], check=True)
 assert_pin_width(button, closed_width, True)
@@ -484,6 +500,10 @@ assert_pin_pulse(button, lambda: subprocess.run(["wmctrl", "-c", "Panel smoke te
 assert_pin_width(button, closed_width, False)
 print("A window close pulsed its collapsed pin without changing its width.")
 click_node(button)
+subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+assert_pin_width(button, closed_width, True)
+assert_pin_width(button, closed_width, False)
+print("Starting a new window briefly opened the titles even after the pointer left.")
 find("Panel smoke terminal", "frame")
 open_pin_editor("Panel smoke terminal")
 click(COLLAPSE_ON_MOUSEOUT, "check box")
@@ -491,7 +511,7 @@ click("Save", "push button")
 button = find("Panel smoke terminal", "push button")
 subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
 assert_pin_width(button, closed_width, True)
-print("Hover expanded the running pin, mouseout collapsed it, and opt-out kept the title visible.")
+print("Entering over a regular task button expanded the pin; mouseout collapsed it.")
 
 subprocess.run(["wmctrl", "-r", "Panel smoke terminal", "-e", "0,140,110,640,420"], check=True)
 time.sleep(.4)
@@ -605,3 +625,30 @@ click(SHOW_DIVIDERS, "check box")
 click("Save", "push button")
 assert_pin_gap("true", "Panel smoke terminal", False)
 assert not config_file().getboolean("LaunchPanel", "show-dividers")
+open_pin_editor("true")
+click(COLLAPSE_ON_MOUSEOUT, "check box")
+click("Save", "push button")
+subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+time.sleep(.2)
+pins = [find(title, "push button") for title in ("Panel smoke terminal", "true")]
+widths = [pin.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).width for pin in pins]
+for title in (ADD_BUTTON, "Panel smoke terminal", "true"):
+    bounds = find(title, "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    subprocess.run(["xdotool", "mousemove", str(bounds.x + bounds.width // 2),
+                    str(bounds.y + bounds.height // 2)], check=True)
+    for index, (pin, width) in enumerate(zip(pins, widths)):
+        assert_pin_width(pin, width, index == 0)
+subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+for pin, width in zip(pins, widths):
+    assert_pin_width(pin, width, False)
+subprocess.run(["wmctrl", "-n", "2"], check=True)
+subprocess.run(["wmctrl", "-s", "1"], check=True)
+for index, (pin, width) in enumerate(zip(pins, widths)):
+    assert_pin_width(pin, width, index == 0)
+for pin, width in zip(pins, widths):
+    assert_pin_width(pin, width, False)
+subprocess.run(["wmctrl", "-s", "0"], check=True)
+print("Switching workspaces previewed running titles and kept stopped pins icon-only.")
+open_pin_editor("true")
+click(COLLAPSE_ON_MOUSEOUT, "check box")
+click("Save", "push button")
