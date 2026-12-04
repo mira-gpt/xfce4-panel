@@ -42,6 +42,7 @@
 
 
 #include "tasklist-widget.h"
+#include "tasklist-pins.h"
 
 
 
@@ -3199,6 +3200,19 @@ xfce_tasklist_button_menu_destroy (GtkWidget         *menu,
 
 
 
+static GtkWidget *
+xfce_tasklist_button_window_menu (XfceTasklistChild *child,
+                                 gboolean          launch_new_instance)
+{
+  GtkWidget *menu = wnck_action_menu_new (child->window);
+  GtkWidget *pins = g_object_get_data (G_OBJECT (child->tasklist), TASKLIST_PINS_WIDGET_KEY);
+  if (launch_new_instance)
+    xfce_tasklist_button_add_launch_new_instance_item (child, menu, FALSE);
+  if (pins)
+    tasklist_pins_add_window_menu_item (pins, menu, child->window);
+  return menu;
+}
+
 static gboolean
 xfce_tasklist_button_button_press_event (GtkWidget         *button,
                                          GdkEventButton    *event,
@@ -3227,8 +3241,7 @@ xfce_tasklist_button_button_press_event (GtkWidget         *button,
 
   if (event->button == 3)
     {
-      menu = wnck_action_menu_new (child->window);
-      xfce_tasklist_button_add_launch_new_instance_item (child, menu, FALSE);
+      menu = xfce_tasklist_button_window_menu (child, TRUE);
       g_signal_connect (G_OBJECT (menu), "selection-done",
           G_CALLBACK (xfce_tasklist_button_menu_destroy), child);
 
@@ -3894,7 +3907,7 @@ xfce_tasklist_group_button_menu (XfceTasklistChild *group_child,
 
           if (action_menu_entries)
             gtk_menu_item_set_submenu (GTK_MENU_ITEM (mi),
-                wnck_action_menu_new (child->window));
+                xfce_tasklist_button_window_menu (child, FALSE));
 
           if (li->next == NULL)
             xfce_tasklist_button_add_launch_new_instance_item (child, menu, TRUE);

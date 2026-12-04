@@ -11,7 +11,14 @@ import pyatspi
 from gi.repository import GLib
 
 
-PANEL_CLICK_TIP = "Tip: While this dialog is open, other panel clicks are blocked. Save or cancel to use the panel again."
+PANEL_CLICK_TIP = "Tip 1: You can keep using the panel while this dialog is open. Save to apply your changes."
+TITLE_PATTERN_TIP = "Tip 2: Apps and terminals can be matched against title patterns. Apps can be quirky; terminal titles are usually more predictable."
+BINARY_TIP = "Tip 3: The binary file picker only accepts executable files (+x)."
+ADD_PIN_TIP = "Tip 4: New LaunchPanel pins are added right beside the plus icon you clicked to open this dialog."
+ADD_BUTTON = "Add to LaunchPanel"
+ADD_DIALOG = "LaunchPanel: Add app or terminal"
+EDIT_BUTTON = "Edit LaunchPanel pin…"
+EDIT_DIALOG = "LaunchPanel: Edit pin"
 
 
 def nodes(root):
@@ -63,6 +70,20 @@ def fields_in(dialog):
     return sorted(fields, key=lambda node: node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).y)
 
 
+def assert_centered(dialog):
+    width, height = map(int, subprocess.check_output(["xdotool", "getdisplaygeometry"], text=True).split())
+    deadline = time.monotonic() + 2
+    while True:
+        bounds = dialog.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+        if (bounds.width > 0 and bounds.height > 0 and
+                abs(bounds.x + bounds.width / 2 - width / 2) <= 40 and
+                abs(bounds.y + bounds.height / 2 - height / 2) <= 40):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{dialog.name!r} is not centered: {bounds}")
+        time.sleep(.05)
+
+
 def config_file():
     path, = (Path(os.environ["XDG_CONFIG_HOME"]) / "xfce4" / "panel").glob("*.pins")
     config = configparser.ConfigParser(interpolation=None)
@@ -75,29 +96,55 @@ def persisted_titles():
     return [config[pin]["title"] for pin in config["Pins"]["order"].split(";") if pin]
 
 
+def assert_pin_positions(*titles):
+    positions = [find(title, "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS).x
+                 for title in (ADD_BUTTON, *titles)]
+    assert positions == sorted(set(positions)), positions
+
+
 def persisted_geometry(title):
     config = config_file()
     return next(config[pin].get("geometry") for pin in config["Pins"]["order"].split(";")
                 if pin and config[pin]["title"] == title)
 
 
-def add_terminal_pin(title, command):
-    click("New application or terminal")
-    dialog = find("New application", "dialog")
+def add_terminal_pin(title, command, pattern="", keep_open=False, run_as="", check_cwd_error=False):
+    click(ADD_BUTTON)
+    dialog = find(ADD_DIALOG, "dialog")
     click_node(next(node for node in nodes(dialog) if node.getRoleName() == "combo box"))
     subprocess.run(["xdotool", "key", "End", "Return"], check=True)
     fields = fields_in(dialog)
-    assert len(fields) == 4, len(fields)
-    for field, value in zip(fields, (title, command, "/tmp")):
+    assert len(fields) == 5, len(fields)
+    for field, value in zip(fields, (title, command, "relative/path" if check_cwd_error else "/tmp", run_as, pattern)):
         fill(field, value)
+    if check_cwd_error:
+        click("Save", "push button")
+        find("Working directory must be an absolute path", "label")
+        click("Close", "push button")
+        fill(fields[2], "/tmp")
+    if keep_open:
+        click("Keep terminal open after the command finishes", "check box")
     click("Save", "push button")
 
 
 def open_pin_editor(title):
     click_node(find(title, "push button"), "3")
-    click("Edit…", "push button")
-    find("Edit pinned application", "dialog")
+    click(EDIT_BUTTON, "push button")
+    find(EDIT_DIALOG, "dialog")
     find(PANEL_CLICK_TIP, "label")
+    find(TITLE_PATTERN_TIP, "label")
+
+
+def add_wrapper_pin(title, window_title, pattern):
+    wrapper = Path(os.environ["XDG_CONFIG_HOME"]) / (title.replace(" ", "-") + ".sh")
+    wrapper.write_text(f'#!/bin/sh\nexec xfce4-terminal --disable-server --dynamic-title-mode=none --title="{window_title}" --execute /bin/sleep 30\n')
+    wrapper.chmod(0o700)
+    click(ADD_BUTTON)
+    fields = fields_in(find(ADD_DIALOG, "dialog"))
+    assert len(fields) == 5, len(fields)
+    for field, value in zip(fields, (title, "xfce4-terminal.desktop", "", str(wrapper), pattern)):
+        fill(field, value)
+    click("Save", "push button")
 
 
 def window_geometry():
@@ -108,13 +155,19 @@ def window_geometry():
 
 if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     find("Panel smoke terminal", "push button")
-    assert persisted_titles() == ["Panel smoke binary", "Panel smoke terminal"]
+    assert persisted_titles() == ["Panel smoke terminal", "true"]
+    assert_pin_positions("Panel smoke terminal", "true")
     print("Pins and drag order survived the panel restart.")
-    add_terminal_pin("Second capture terminal", "sleep 30")
+    add_terminal_pin("Second capture terminal", "sleep 30", "^second capture terminal$")
     click("Panel smoke terminal", "push button")
     find("Panel smoke terminal", "frame")
+    click(ADD_BUTTON, "push button")
+    find(ADD_DIALOG, "dialog")
     click("Second capture terminal", "push button")
     find("Second capture terminal", "frame")
+    find(ADD_DIALOG, "dialog")
+    click("Cancel", "push button")
+    print("Another panel pin opened while the add dialog stayed open.")
     assert persisted_geometry("Second capture terminal") is None
     open_pin_editor("Panel smoke terminal")
     click("Capture All Positions and Sizes", "push button")
@@ -126,8 +179,81 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     find("2 windows captured. Save to apply.", "label")
     click("Save", "push button")
     assert persisted_geometry("Panel smoke terminal") and persisted_geometry("Second capture terminal")
-    assert persisted_geometry("Panel smoke binary") is None
+    assert persisted_geometry("true") is None
     print("Capture all saved both open pins, skipped the closed pin, and honored Cancel.")
+    add_wrapper_pin("Left app pin", "Left browser test", "^left browser test$")
+    add_wrapper_pin("Right app pin", "Right browser test", "^right browser test$")
+    for pin_name, window_title in (("Left app pin", "Left browser test"), ("Right app pin", "Right browser test")):
+        click(pin_name, "push button")
+        find(window_title, "frame")
+    click("Left app pin", "push button")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if subprocess.check_output(["xdotool", "getactivewindow", "getwindowname"], text=True).strip() == "Left browser test":
+            break
+        time.sleep(.1)
+    else:
+        raise RuntimeError("The left pin did not activate its own window.")
+    wins = subprocess.check_output(["wmctrl", "-l"], text=True).splitlines()
+    assert sum(line.endswith(" Left browser test") for line in wins) == 1, wins
+    print("Wrappers launched two windows of the same app; the title pattern selected the right one without a duplicate.")
+    click_node(find("Left app pin", "push button"), "3")
+    menu = find("Left app pin", "dialog")
+    click_node(next(node for node in nodes(menu) if node.name == "Close"))
+    deadline = time.monotonic() + 4
+    while True:
+        wins = subprocess.check_output(["wmctrl", "-l"], text=True).splitlines()
+        if not any(line.endswith(" Left browser test") for line in wins):
+            break
+        assert time.monotonic() < deadline, wins
+        time.sleep(.1)
+    assert any(line.endswith(" Right browser test") for line in wins), wins
+    assert "Left app pin" in persisted_titles()
+    click_node(find("Left app pin", "push button"), "3")
+    menu = find("Left app pin", "dialog")
+    assert not next(node for node in nodes(menu) if node.name == "Close").getState().contains(pyatspi.STATE_SENSITIVE)
+    click_node(next(node for node in nodes(menu) if node.name == "Cancel"))
+    print("Close only closed the matching window, kept the pin, and became disabled once it was closed.")
+    add_terminal_pin("Hold terminal test", "true", keep_open=True)
+    config = config_file()
+    assert any(config[pin].getboolean("keep-open", fallback=False)
+               for pin in config["Pins"]["order"].split(";") if pin and config[pin]["title"] == "Hold terminal test")
+    click("Hold terminal test", "push button")
+    find("Hold terminal test", "frame")
+    time.sleep(.5)
+    assert any(line.endswith(" Hold terminal test") for line in
+               subprocess.check_output(["wmctrl", "-l"], text=True).splitlines())
+    subprocess.run(["wmctrl", "-c", "Hold terminal test"], check=True)
+    print("The hold checkbox persisted and kept the terminal open after its command exited.")
+    desktop_id = "launchpanel-smoke-app.desktop"
+    desktop_file = Path(os.environ["XDG_DATA_HOME"]) / "applications" / desktop_id
+    desktop_file.parent.mkdir(parents=True, exist_ok=True)
+    desktop_file.write_text(
+        "[Desktop Entry]\nType=Application\nName=LaunchPanel smoke app\n"
+        "Exec=xmessage -name LaunchPanelSmokeApp test\nStartupWMClass=LaunchPanelSmokeApp\n"
+    )
+    with subprocess.Popen(["xmessage", "-name", "LaunchPanelSmokeApp", "-title", "Pin this window", "test"]) as app:
+        try:
+            click_node(find("Pin this window", "toggle button"), "3")
+            # Wnck's popup does not expose its items in the AT-SPI desktop tree.
+            subprocess.run(["xdotool", "key", "--delay", "150", "Home", "Return"], check=True)
+            dialog = find(ADD_DIALOG, "dialog")
+            title, target = fields_in(dialog)[:2]
+            assert title.queryText().getText(0, -1) == "Pin this window"
+            assert target.queryText().getText(0, -1) == desktop_id
+            click("Save", "push button")
+            config = config_file()
+            assert any(config[pin]["target"] == desktop_id and config[pin]["title"] == "Pin this window"
+                       for pin in config["Pins"]["order"].split(";") if pin)
+        finally:
+            app.terminate()
+    print("The running app’s right-click menu prefilled its title and desktop launcher and saved a pin.")
+    add_terminal_pin("Root shell configuration", "", run_as="root", check_cwd_error=True)
+    config = config_file()
+    pin_id = next(pin for pin in config["Pins"]["order"].split(";")
+                  if pin and config[pin]["title"] == "Root shell configuration")
+    assert (config[pin_id]["target"], config[pin_id]["run-as"], config[pin_id]["cwd"]) == ("", "root", "/tmp")
+    print("The dialog explained the relative directory error and accepted a blank Run As command without launching it.")
     add_terminal_pin("Missing terminal command", "/nonexistent/xfce-pin-smoke")
     click("Missing terminal command", "push button")
     find("Terminal command failed", "label")
@@ -135,15 +261,23 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     print("Missing terminal command produced a visible error dialog.")
     sys.exit(0)
 
-click("New application or terminal")
-dialog = find("New application", "dialog")
+click(ADD_BUTTON)
+dialog = find(ADD_DIALOG, "dialog")
+assert_centered(dialog)
 find(PANEL_CLICK_TIP, "label")
+find(BINARY_TIP, "label")
+find(ADD_PIN_TIP, "label")
+keep_open = find("Keep terminal open after the command finishes", "check box")
+assert keep_open.getState().contains(pyatspi.STATE_SHOWING)
+assert not keep_open.getState().contains(pyatspi.STATE_SENSITIVE)
 combo = next(node for node in nodes(dialog) if node.getRoleName() == "combo box")
 click_node(combo)
 subprocess.run(["xdotool", "key", "End", "Return"], check=True)
 time.sleep(.2)
+assert keep_open.getState().contains(pyatspi.STATE_SENSITIVE)
+assert not any(node.name == BINARY_TIP and node.getState().contains(pyatspi.STATE_SHOWING) for node in nodes(dialog))
 fields = fields_in(dialog)
-assert len(fields) == 4, len(fields)
+assert len(fields) == 5, len(fields)
 for field, value in zip(fields, ("Panel smoke terminal", "pwd; sleep 20", "/tmp")):
     fill(field, value)
 click("Start at login", "check box")
@@ -168,8 +302,8 @@ time.sleep(.4)
 original = window_geometry()
 assert original is not None
 click_node(button, "3")
-click("Edit…", "push button")
-find("Edit pinned application", "dialog")
+click(EDIT_BUTTON, "push button")
+assert_centered(find(EDIT_DIALOG, "dialog"))
 click("Capture Position and Size", "push button")
 click("Save", "push button")
 config = config_file()
@@ -209,23 +343,56 @@ while button.description == "Minimized" and time.monotonic() < deadline:
 assert button.description != "Minimized", "Pin did not restore its window."
 print("Minimized pin stayed expanded and restored on click.")
 
-click("New application or terminal")
-fields = fields_in(find("New application", "dialog"))
-assert len(fields) == 3, len(fields)
-for field, value in zip(fields, ("Panel smoke binary", "/usr/bin/true")):
-    fill(field, value)
+click(ADD_BUTTON)
+fields = fields_in(find(ADD_DIALOG, "dialog"))
+assert len(fields) == 5, len(fields)
+click("Browse…", "push button")
+find("Select an executable")
+subprocess.run(["xdotool", "key", "ctrl+l", "sleep", ".4", "key", "ctrl+a", "type", "/usr/bin/true"], check=True)
+click("Select", "push button")
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    if fields[1].queryText().getText(0, -1) == "/usr/bin/true":
+        break
+    time.sleep(.1)
+else:
+    root = pyatspi.Registry.getDesktop(0)
+    values = [(node.name, node.queryText().getText(0, -1)) for node in nodes(root)
+              if node.getRoleName() in {"text", "entry"} and node.getState().contains(pyatspi.STATE_SHOWING)]
+    subprocess.run(["wmctrl", "-l"], check=False)
+    raise RuntimeError(f"The executable chooser did not fill the binary entry: {values}")
+click("Test Path", "push button")
+find("The file exists and is readable and executable.", "label")
+click("Close", "push button")
+probe = Path(os.environ["XDG_CONFIG_HOME"]) / "file-permissions-test"
+probe.touch(mode=0o600)
+fill(fields[1], str(probe))
+click("Test Path", "push button")
+find("The file is not executable (+x).", "label")
+click("Close", "push button")
+probe.chmod(0o100)
+click("Test Path", "push button")
+find("The file is not readable.", "label")
+click("Close", "push button")
+fill(fields[1], "/usr/bin/true")
+print("Test Path checked read and execute permissions without launching the file.")
 click("Save", "push button")
-source = find("Panel smoke binary", "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-target = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-assert persisted_titles() == ["Panel smoke terminal", "Panel smoke binary"]
+assert any(config_file()[pin].get("target") == "/usr/bin/true"
+           for pin in config_file()["Pins"]["order"].split(";") if pin)
+print("The file chooser saved the executable path and the blank title became 'true'.")
+source = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+target = find("true", "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+assert persisted_titles() == ["true", "Panel smoke terminal"]
+assert_pin_positions("true", "Panel smoke terminal")
 subprocess.run(["xdotool", "mousemove", str(source.x + source.width // 2), str(source.y + source.height // 2),
                 "mousedown", "1", "sleep", ".1", "mousemove", str(source.x - 12), str(source.y + source.height // 2),
                 "sleep", ".2", "mousemove", str(target.x + target.width // 2), str(target.y + target.height // 2),
                 "sleep", ".3", "mouseup", "1"], check=True)
 deadline = time.monotonic() + 3
 while time.monotonic() < deadline:
-    if persisted_titles() == ["Panel smoke binary", "Panel smoke terminal"]:
-        print("Drag reordered both pins and saved their positions.")
+    if persisted_titles() == ["Panel smoke terminal", "true"]:
+        assert_pin_positions("Panel smoke terminal", "true")
+        print("Drag reordered both pins to the right of the fixed plus and saved their positions.")
         break
     time.sleep(.1)
 else:

@@ -168,6 +168,8 @@ tasklist_plugin_construct (XfcePanelPlugin *panel_plugin)
 
   /* show the tasklist */
   GtkWidget *pins = tasklist_pins_new (panel_plugin);
+  g_object_set_data_full (G_OBJECT (plugin->tasklist), TASKLIST_PINS_WIDGET_KEY,
+                          g_object_ref_sink (pins), g_object_unref);
   gtk_box_pack_start (GTK_BOX (plugin->box), pins, FALSE, FALSE, 0);
   gtk_box_reorder_child (GTK_BOX (plugin->box), pins, 1);
   gtk_widget_show (pins);

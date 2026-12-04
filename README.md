@@ -8,6 +8,24 @@ application launchers, panel menus, a workspace switcher and more. Many
 aspects of the panel can be configured through the GUI, but also by GTK+ 
 style properties and hidden Xfconf settings.
 
+### LaunchPanel (experimental patch)
+
+LaunchPanel adds a **+** button to **Window Buttons**. New app and terminal
+pins appear to its right, can be reordered by dragging, and remember their
+order. Right-click a pin to close its window, edit it, or remove it from
+LaunchPanel. Closing a window keeps its pin. You can
+still use the taskbar and open existing pins while the editor is open.
+Right-click a running window in Window Buttons and choose **Add to LaunchPanel…**
+to prefill its title and launcher. Review the fields and save to add the pin.
+
+App pins accept a desktop ID or executable path, with an optional launch
+wrapper. Use a window title pattern to distinguish windows of the same app.
+Terminal pins support a working directory, a command, and keeping the window
+open after the command finishes. Saved window positions and sizes can be
+captured one at a time or for all open pins. Run-as pins use the system's
+existing sudo policy and cannot start automatically at login. A blank Run As
+terminal command starts the target account's shell in the selected directory.
+
 ----
 
 ### Homepage
