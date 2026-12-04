@@ -11,6 +11,9 @@ import pyatspi
 from gi.repository import GLib
 
 
+PANEL_CLICK_TIP = "Tip: While this dialog is open, other panel clicks are blocked. Save or cancel to use the panel again."
+
+
 def nodes(root):
     yield root
     for child in root:
@@ -72,6 +75,31 @@ def persisted_titles():
     return [config[pin]["title"] for pin in config["Pins"]["order"].split(";") if pin]
 
 
+def persisted_geometry(title):
+    config = config_file()
+    return next(config[pin].get("geometry") for pin in config["Pins"]["order"].split(";")
+                if pin and config[pin]["title"] == title)
+
+
+def add_terminal_pin(title, command):
+    click("New application or terminal")
+    dialog = find("New application", "dialog")
+    click_node(next(node for node in nodes(dialog) if node.getRoleName() == "combo box"))
+    subprocess.run(["xdotool", "key", "End", "Return"], check=True)
+    fields = fields_in(dialog)
+    assert len(fields) == 4, len(fields)
+    for field, value in zip(fields, (title, command, "/tmp")):
+        fill(field, value)
+    click("Save", "push button")
+
+
+def open_pin_editor(title):
+    click_node(find(title, "push button"), "3")
+    click("Edit…", "push button")
+    find("Edit pinned application", "dialog")
+    find(PANEL_CLICK_TIP, "label")
+
+
 def window_geometry():
     info = subprocess.check_output(["wmctrl", "-lG"], text=True)
     return next((tuple(map(int, line.split()[2:6])) for line in info.splitlines()
@@ -82,16 +110,40 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     find("Panel smoke terminal", "push button")
     assert persisted_titles() == ["Panel smoke binary", "Panel smoke terminal"]
     print("Pins and drag order survived the panel restart.")
+    add_terminal_pin("Second capture terminal", "sleep 30")
+    click("Panel smoke terminal", "push button")
+    find("Panel smoke terminal", "frame")
+    click("Second capture terminal", "push button")
+    find("Second capture terminal", "frame")
+    assert persisted_geometry("Second capture terminal") is None
+    open_pin_editor("Panel smoke terminal")
+    click("Capture All Positions and Sizes", "push button")
+    find("2 windows captured. Save to apply.", "label")
+    click("Cancel", "push button")
+    assert persisted_geometry("Second capture terminal") is None
+    open_pin_editor("Panel smoke terminal")
+    click("Capture All Positions and Sizes", "push button")
+    find("2 windows captured. Save to apply.", "label")
+    click("Save", "push button")
+    assert persisted_geometry("Panel smoke terminal") and persisted_geometry("Second capture terminal")
+    assert persisted_geometry("Panel smoke binary") is None
+    print("Capture all saved both open pins, skipped the closed pin, and honored Cancel.")
+    add_terminal_pin("Missing terminal command", "/nonexistent/xfce-pin-smoke")
+    click("Missing terminal command", "push button")
+    find("Terminal command failed", "label")
+    find("Missing terminal command exited with status 127.", "label")
+    print("Missing terminal command produced a visible error dialog.")
     sys.exit(0)
 
 click("New application or terminal")
 dialog = find("New application", "dialog")
+find(PANEL_CLICK_TIP, "label")
 combo = next(node for node in nodes(dialog) if node.getRoleName() == "combo box")
 click_node(combo)
 subprocess.run(["xdotool", "key", "End", "Return"], check=True)
 time.sleep(.2)
 fields = fields_in(dialog)
-assert len(fields) == 3, len(fields)
+assert len(fields) == 4, len(fields)
 for field, value in zip(fields, ("Panel smoke terminal", "pwd; sleep 20", "/tmp")):
     fill(field, value)
 click("Start at login", "check box")
@@ -118,7 +170,7 @@ assert original is not None
 click_node(button, "3")
 click("Edit…", "push button")
 find("Edit pinned application", "dialog")
-click("Snapshot window metrics", "push button")
+click("Capture Position and Size", "push button")
 click("Save", "push button")
 config = config_file()
 terminal_id = config["Pins"]["order"].split(";")[0]
@@ -159,7 +211,7 @@ print("Minimized pin stayed expanded and restored on click.")
 
 click("New application or terminal")
 fields = fields_in(find("New application", "dialog"))
-assert len(fields) == 2, len(fields)
+assert len(fields) == 3, len(fields)
 for field, value in zip(fields, ("Panel smoke binary", "/usr/bin/true")):
     fill(field, value)
 click("Save", "push button")

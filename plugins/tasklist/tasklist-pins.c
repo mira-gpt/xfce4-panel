@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <gio/gdesktopappinfo.h>
 #include <glib/gi18n.h>
 #include <glib/gstdio.h>
@@ -23,7 +24,7 @@ typedef struct
 typedef struct
 {
   Pins *pins;
-  gchar *id, *title, *target, *cwd;
+  gchar *id, *title, *target, *cwd, *run_as;
   gboolean terminal, autostart, link_opened;
   gboolean restore_geometry;
   gint x, y, width, height;
@@ -93,11 +94,48 @@ terminal_role (Pin *pin)
   return g_strconcat ("xfce-panel-pin-", pin->id, NULL);
 }
 
-static gchar **
-pin_argv (Pin *pin)
+static gboolean
+uses_terminal (const Pin *pin)
 {
-  GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+  return pin->terminal || pin->run_as != NULL;
+}
+
+static gchar **
+run_as_command (Pin *pin, GError **error)
+{
+  g_auto (GStrv) command = NULL;
+  if (!g_regex_match_simple ("^[A-Za-z_][A-Za-z0-9_.-]*[$]?\\z", pin->run_as, 0, 0))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, _("Enter a valid user name."));
+      return NULL;
+    }
   if (pin->terminal)
+    {
+      if (!g_shell_parse_argv (pin->target, NULL, &command, error))
+        return NULL;
+    }
+  else
+    {
+      command = g_new0 (gchar *, 2);
+      command[0] = g_strdup (pin->target);
+    }
+  if (!command[0] || !g_path_is_absolute (command[0]))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                           _("Run as requires an absolute executable path, optionally followed by arguments in Terminal mode."));
+      return NULL;
+    }
+  return g_steal_pointer (&command);
+}
+
+static gchar **
+pin_argv (Pin *pin, const gchar *status_path, GError **error)
+{
+  g_auto (GStrv) command = pin->run_as ? run_as_command (pin, error) : NULL;
+  if (pin->run_as && !command)
+    return NULL;
+  GPtrArray *argv = g_ptr_array_new_with_free_func (g_free);
+  if (uses_terminal (pin))
     {
       g_ptr_array_add (argv, g_strdup ("xfce4-terminal"));
       g_ptr_array_add (argv, g_strdup ("--disable-server"));
@@ -105,13 +143,34 @@ pin_argv (Pin *pin)
       g_autofree gchar *role = terminal_role (pin);
       g_ptr_array_add (argv, g_strconcat ("--role=", role, NULL));
       g_ptr_array_add (argv, g_strconcat ("--title=", pin->title, NULL));
-      g_ptr_array_add (argv, g_strconcat ("--working-directory=", pin->cwd, NULL));
+      g_ptr_array_add (argv, g_strconcat ("--working-directory=", pin->terminal ? pin->cwd : "/", NULL));
       if (*pin->target)
         {
           g_ptr_array_add (argv, g_strdup ("--execute"));
-          g_ptr_array_add (argv, g_strdup ("/bin/sh"));
-          g_ptr_array_add (argv, g_strdup ("-c"));
-          g_ptr_array_add (argv, g_strdup (pin->target));
+          if (status_path)
+            {
+              g_ptr_array_add (argv, g_strdup ("/bin/sh"));
+              g_ptr_array_add (argv, g_strdup ("-c"));
+              g_ptr_array_add (argv, g_strdup ("report=$1; shift; \"$@\"; status=$?; "
+                                               "printf '%s\\n' \"$status\" > \"$report\"; exit \"$status\""));
+              g_ptr_array_add (argv, g_strdup ("xfce-panel-pin"));
+              g_ptr_array_add (argv, g_strdup (status_path));
+            }
+          if (pin->run_as)
+            {
+              g_ptr_array_add (argv, g_strdup ("/usr/bin/sudo"));
+              g_ptr_array_add (argv, g_strdup ("-u"));
+              g_ptr_array_add (argv, g_strdup (pin->run_as));
+              g_ptr_array_add (argv, g_strdup ("--"));
+              for (guint i = 0; command[i]; i++)
+                g_ptr_array_add (argv, g_strdup (command[i]));
+            }
+          else
+            {
+              g_ptr_array_add (argv, g_strdup ("/bin/sh"));
+              g_ptr_array_add (argv, g_strdup ("-c"));
+              g_ptr_array_add (argv, g_strdup (pin->target));
+            }
         }
     }
   else
@@ -130,17 +189,18 @@ pin_argv (Pin *pin)
 static WnckWindow *
 pin_window (Pin *pin)
 {
-  if (!pin->pins->screen || (!pin->terminal && is_web (pin->target)))
+  gboolean terminal = uses_terminal (pin);
+  if (!pin->pins->screen || (!terminal && is_web (pin->target)))
     return NULL;
 
   GDesktopAppInfo *app = pin->application;
   const gchar *pid = pin->process ? g_subprocess_get_identifier (pin->process) : NULL;
-  if (!pin->terminal && !app && !pid)
+  if (!terminal && !app && !pid)
     return NULL;
-  g_autofree gchar *role = pin->terminal ? terminal_role (pin) : NULL;
+  g_autofree gchar *role = terminal ? terminal_role (pin) : NULL;
   const gchar *id = app ? g_app_info_get_id (G_APP_INFO (app)) : NULL;
   g_autofree gchar *fallback = id && g_str_has_suffix (id, ".desktop") ? g_strndup (id, strlen (id) - strlen (".desktop")) : NULL;
-  const gchar *expected = pin->terminal ? "Xfce4-terminal" : app ? g_desktop_app_info_get_startup_wm_class (app) : NULL;
+  const gchar *expected = terminal ? "Xfce4-terminal" : app ? g_desktop_app_info_get_startup_wm_class (app) : NULL;
   if (!expected || !*expected)
     expected = fallback;
 
@@ -227,14 +287,60 @@ watch_windows (GtkWidget *box, Pins *pins)
 }
 
 static void
-show_error (Pins *pins, const gchar *summary, const gchar *detail)
+show_widget_error (GtkWidget *widget, const gchar *summary, const gchar *detail)
 {
-  GtkWidget *toplevel = gtk_widget_get_toplevel (pins->box);
+  GtkWidget *toplevel = gtk_widget_get_toplevel (widget);
   GtkWidget *dialog = gtk_message_dialog_new (GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL,
       GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", summary);
   gtk_message_dialog_format_secondary_text (GTK_MESSAGE_DIALOG (dialog), "%s", detail);
   g_signal_connect_swapped (dialog, "response", G_CALLBACK (gtk_widget_destroy), dialog);
   gtk_widget_show (dialog);
+}
+
+static void
+show_error (Pins *pins, const gchar *summary, const gchar *detail)
+{
+  show_widget_error (pins->box, summary, detail);
+}
+
+typedef struct
+{
+  GWeakRef button;
+  gchar *title;
+  gchar *status_path;
+  gboolean terminal;
+  gint64 deadline;
+} PinLaunch;
+
+static void
+launch_finished (GObject *object, GAsyncResult *result, gpointer data)
+{
+  GSubprocess *process = G_SUBPROCESS (object);
+  PinLaunch *launch = data;
+  g_autoptr (GtkWidget) button = g_weak_ref_get (&launch->button);
+  g_autofree gchar *status_text = NULL;
+  gint status = 0;
+  if (g_subprocess_wait_finish (process, result, NULL))
+    {
+      if (g_subprocess_get_if_exited (process))
+        status = g_subprocess_get_exit_status (process);
+      else if (g_subprocess_get_if_signaled (process) && !launch->terminal)
+        status = 128 + g_subprocess_get_term_sig (process);
+      if (launch->status_path && g_file_get_contents (launch->status_path, &status_text, NULL, NULL)
+          && *status_text)
+        status = (gint) g_ascii_strtoll (status_text, NULL, 10);
+    }
+  if (status && button && gtk_widget_get_parent (button) && g_get_monotonic_time () <= launch->deadline)
+    {
+      g_autofree gchar *detail = g_strdup_printf (_("%s exited with status %d."), launch->title, status);
+      show_widget_error (button, launch->terminal ? _("Terminal command failed") : _("Application failed to start"), detail);
+    }
+  if (launch->status_path)
+    g_unlink (launch->status_path);
+  g_free (launch->status_path);
+  g_free (launch->title);
+  g_weak_ref_clear (&launch->button);
+  g_free (launch);
 }
 
 static void
@@ -252,16 +358,43 @@ launch_pin (GtkButton *button, Pin *pin)
     }
 
   g_autoptr (GError) error = NULL;
-  gboolean web = !pin->terminal && is_web (pin->target);
+  gboolean terminal = uses_terminal (pin);
+  gboolean web = !terminal && is_web (pin->target);
   gboolean started;
   if (pin->restore_geometry && !web)
     pin->launching_until = g_get_monotonic_time () + 15 * G_TIME_SPAN_SECOND;
-  if (pin->terminal || g_path_is_absolute (pin->target))
+  if (terminal || g_path_is_absolute (pin->target))
     {
-      g_auto (GStrv) argv = pin_argv (pin);
-      g_clear_object (&pin->process);
-      pin->process = g_subprocess_newv ((const gchar *const *) argv, G_SUBPROCESS_FLAGS_NONE, &error);
-      started = pin->process != NULL;
+      g_autofree gchar *status_path = NULL;
+      if (terminal && *pin->target)
+        {
+          gint fd = g_file_open_tmp ("xfce-panel-pin-XXXXXX", &status_path, &error);
+          if (fd >= 0)
+            close (fd);
+        }
+      started = FALSE;
+      if (!error)
+        {
+          g_auto (GStrv) argv = pin_argv (pin, status_path, &error);
+          if (argv)
+            {
+              g_clear_object (&pin->process);
+              pin->process = g_subprocess_newv ((const gchar *const *) argv, G_SUBPROCESS_FLAGS_NONE, &error);
+              started = pin->process != NULL;
+            }
+        }
+      if (started)
+        {
+          PinLaunch *launch = g_new0 (PinLaunch, 1);
+          g_weak_ref_init (&launch->button, G_OBJECT (button));
+          launch->title = g_strdup (pin->title);
+          launch->terminal = terminal;
+          launch->status_path = g_steal_pointer (&status_path);
+          launch->deadline = pin->run_as ? G_MAXINT64 : g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+          g_subprocess_wait_async (pin->process, NULL, launch_finished, launch);
+        }
+      else if (status_path)
+        g_unlink (status_path);
     }
   else
     {
@@ -279,7 +412,8 @@ launch_pin (GtkButton *button, Pin *pin)
   if (!started)
     {
       pin->launching_until = 0;
-      show_error (pin->pins, _("Could not open application"), error ? error->message : _("The application is no longer installed."));
+      show_error (pin->pins, terminal ? _("Could not open terminal") : _("Could not open application"),
+                  error ? error->message : _("The application is no longer installed."));
     }
   else if (web)
     {
@@ -321,6 +455,11 @@ set_autostart (Pin *pin, gboolean enabled, GError **error)
   g_autofree gchar *directory = g_build_filename (g_get_user_config_dir (), "autostart", NULL);
   g_autofree gchar *name = g_strdup_printf ("xfce-panel-pin-%s.desktop", pin->id);
   g_autofree gchar *path = g_build_filename (directory, name, NULL);
+  if (enabled && pin->run_as)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, _("Run as pins cannot start automatically at login."));
+      return FALSE;
+    }
   if (!enabled)
     {
       if (g_unlink (path) == 0 || errno == ENOENT)
@@ -330,7 +469,7 @@ set_autostart (Pin *pin, gboolean enabled, GError **error)
     {
       g_autoptr (GKeyFile) file = g_key_file_new ();
       g_autoptr (GString) exec = g_string_new (NULL);
-      g_auto (GStrv) argv = pin_argv (pin);
+      g_auto (GStrv) argv = pin_argv (pin, NULL, NULL);
       for (guint i = 0; argv[i]; i++)
         append_exec_argument (exec, argv[i]);
       g_key_file_set_string (file, "Desktop Entry", "Type", "Application");
@@ -355,6 +494,8 @@ save_pins (Pins *pins)
       g_key_file_set_string (file, pin->id, "title", pin->title);
       g_key_file_set_string (file, pin->id, "target", pin->target);
       g_key_file_set_string (file, pin->id, "cwd", pin->cwd);
+      if (pin->run_as)
+        g_key_file_set_string (file, pin->id, "run-as", pin->run_as);
       g_key_file_set_boolean (file, pin->id, "terminal", pin->terminal);
       g_key_file_set_boolean (file, pin->id, "autostart", pin->autostart);
       if (pin->restore_geometry)
@@ -378,6 +519,7 @@ pin_free (gpointer data)
   g_free (pin->title);
   g_free (pin->target);
   g_free (pin->cwd);
+  g_free (pin->run_as);
   g_clear_object (&pin->process);
   g_clear_object (&pin->application);
   g_free (pin);
@@ -444,9 +586,17 @@ entry (GtkGrid *grid, gint row, const gchar *name, const gchar *value)
 
 typedef struct
 {
+  Pin *pin;
+  gint x, y, width, height;
+} PinGeometry;
+
+typedef struct
+{
   Pin *old;
   GtkWidget *binary, *command, *cwd, *enable, *metrics;
+  GtkLabel *capture_status;
   GtkSpinButton *x, *y, *width, *height;
+  GArray *captured;
 } PinDialog;
 
 static void
@@ -477,22 +627,68 @@ metric (GtkGrid *grid, gint col, const gchar *name, gint initial, gint minimum)
   return GTK_SPIN_BUTTON (spin);
 }
 
-static void
-snapshot_geometry (GtkButton *button, PinDialog *fields)
+static gboolean
+capture_geometry (Pin *pin, PinGeometry *geometry)
 {
-  WnckWindow *window = pin_window (fields->old);
+  WnckWindow *window = pin_window (pin);
   if (!window)
-    {
-      gtk_widget_set_sensitive (GTK_WIDGET (button), FALSE);
-      return;
-    }
-  gint x, y, width, height;
-  wnck_window_get_geometry (window, &x, &y, &width, &height);
-  gtk_spin_button_set_value (fields->x, x);
-  gtk_spin_button_set_value (fields->y, y);
-  gtk_spin_button_set_value (fields->width, width);
-  gtk_spin_button_set_value (fields->height, height);
+    return FALSE;
+  geometry->pin = pin;
+  wnck_window_get_geometry (window, &geometry->x, &geometry->y, &geometry->width, &geometry->height);
+  return geometry->width > 0 && geometry->height > 0;
+}
+
+static void
+show_captured_geometry (PinDialog *fields, const PinGeometry *geometry)
+{
+  gtk_spin_button_set_value (fields->x, geometry->x);
+  gtk_spin_button_set_value (fields->y, geometry->y);
+  gtk_spin_button_set_value (fields->width, geometry->width);
+  gtk_spin_button_set_value (fields->height, geometry->height);
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (fields->enable), TRUE);
+}
+
+static void
+capture_pin_geometry (GtkButton *button, PinDialog *fields)
+{
+  PinGeometry geometry;
+  if (capture_geometry (fields->old, &geometry))
+    show_captured_geometry (fields, &geometry);
+  else
+    show_widget_error (GTK_WIDGET (button), _("No window to capture"), _("Open this pinned application or terminal first."));
+}
+
+static void
+capture_all_geometry (GtkButton *button, PinDialog *fields)
+{
+  Pins *pins = fields->old->pins;
+  g_array_set_size (fields->captured, 0);
+  guint count = 0;
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      PinGeometry geometry;
+      if (!capture_geometry (g_ptr_array_index (pins->items, i), &geometry))
+        continue;
+      count++;
+      if (geometry.pin == fields->old)
+        show_captured_geometry (fields, &geometry);
+      else
+        g_array_append_val (fields->captured, geometry);
+    }
+  g_autofree gchar *status = count ? g_strdup_printf (ngettext ("%u window captured. Save to apply.",
+                                                                "%u windows captured. Save to apply.", count), count)
+                                   : g_strdup (_("No open pinned windows to capture."));
+  gtk_label_set_text (fields->capture_status, status);
+}
+
+static void
+run_as_changed (GtkEditable *field, GtkToggleButton *startup)
+{
+  g_autofree gchar *name = g_strdup (gtk_entry_get_text (GTK_ENTRY (field)));
+  gboolean enabled = *g_strstrip (name) != '\0';
+  if (enabled)
+    gtk_toggle_button_set_active (startup, FALSE);
+  gtk_widget_set_sensitive (GTK_WIDGET (startup), !enabled);
 }
 
 static void
@@ -520,7 +716,8 @@ edit_pin (Pins *pins, Pin *old)
   gtk_grid_attach (GTK_GRID (grid), type_label, 0, 0, 1, 1);
   gtk_grid_attach (GTK_GRID (grid), mode, 1, 0, 1, 1);
 
-  PinDialog fields = { .old = old };
+  g_autoptr (GArray) captured = g_array_new (FALSE, FALSE, sizeof (PinGeometry));
+  PinDialog fields = { .old = old, .captured = captured };
   GtkWidget *title = entry (GTK_GRID (grid), 1, _("_Title"), old ? old->title : "");
   fields.binary = entry (GTK_GRID (grid), 2, _("_Executable or desktop ID"), old && !old->terminal ? old->target : "");
   gtk_entry_set_placeholder_text (GTK_ENTRY (fields.binary), _("/usr/bin/application or application.desktop"));
@@ -543,14 +740,34 @@ edit_pin (Pins *pins, Pin *old)
 
   if (old)
     {
-      GtkWidget *snapshot = gtk_button_new_with_mnemonic (_("_Snapshot window metrics"));
-      gtk_widget_set_sensitive (snapshot, pin_window (old) != NULL);
-      gtk_grid_attach (GTK_GRID (grid), snapshot, 1, 7, 1, 1);
-      g_signal_connect (snapshot, "clicked", G_CALLBACK (snapshot_geometry), &fields);
+      GtkWidget *capture_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+      GtkWidget *actions = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+      GtkWidget *capture = gtk_button_new_with_mnemonic (_("_Capture Position and Size"));
+      GtkWidget *all = gtk_button_new_with_mnemonic (_("Capture _All Positions and Sizes"));
+      fields.capture_status = GTK_LABEL (gtk_label_new (NULL));
+      gtk_label_set_xalign (fields.capture_status, 0);
+      gtk_widget_set_tooltip_text (all, _("Capture all open pinned apps and terminals. Save applies these changes; Cancel discards them."));
+      gtk_box_pack_start (GTK_BOX (actions), capture, FALSE, FALSE, 0);
+      gtk_box_pack_start (GTK_BOX (actions), all, FALSE, FALSE, 0);
+      gtk_box_pack_start (GTK_BOX (capture_box), actions, FALSE, FALSE, 0);
+      gtk_box_pack_start (GTK_BOX (capture_box), GTK_WIDGET (fields.capture_status), FALSE, FALSE, 0);
+      gtk_grid_attach (GTK_GRID (grid), capture_box, 1, 7, 1, 1);
+      g_signal_connect (capture, "clicked", G_CALLBACK (capture_pin_geometry), &fields);
+      g_signal_connect (all, "clicked", G_CALLBACK (capture_all_geometry), &fields);
     }
   GtkWidget *startup = gtk_check_button_new_with_mnemonic (_("Start at _login"));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (startup), old && old->autostart);
   gtk_grid_attach (GTK_GRID (grid), startup, 1, 8, 1, 1);
+  GtkWidget *run_as = entry (GTK_GRID (grid), 9, _("Run _as"), old && old->run_as ? old->run_as : "");
+  gtk_entry_set_placeholder_text (GTK_ENTRY (run_as), _("Empty uses your account"));
+  gtk_widget_set_tooltip_text (run_as, _("Enter a user name, such as root. The command needs an absolute path. Sudo handles authentication in a terminal."));
+  g_signal_connect (run_as, "changed", G_CALLBACK (run_as_changed), startup);
+  run_as_changed (GTK_EDITABLE (run_as), GTK_TOGGLE_BUTTON (startup));
+  GtkWidget *tip = gtk_label_new (_("Tip: While this dialog is open, other panel clicks are blocked. Save or cancel to use the panel again."));
+  gtk_label_set_xalign (GTK_LABEL (tip), 0);
+  gtk_label_set_line_wrap (GTK_LABEL (tip), TRUE);
+  gtk_label_set_max_width_chars (GTK_LABEL (tip), 58);
+  gtk_grid_attach (GTK_GRID (grid), tip, 0, 10, 2, 1);
   gtk_widget_show_all (dialog);
   toggle_mode (GTK_COMBO_BOX (mode), &fields);
 
@@ -560,6 +777,9 @@ edit_pin (Pins *pins, Pin *old)
       gboolean terminal = gtk_combo_box_get_active (GTK_COMBO_BOX (mode)) == 1;
       g_autofree gchar *value = g_strdup (gtk_entry_get_text (GTK_ENTRY (terminal ? fields.command : fields.binary)));
       g_autofree gchar *directory = g_strdup (terminal ? gtk_entry_get_text (GTK_ENTRY (fields.cwd)) : "");
+      g_autofree gchar *username = g_strdup (gtk_entry_get_text (GTK_ENTRY (run_as)));
+      if (!*g_strstrip (username))
+        g_clear_pointer (&username, g_free);
       g_strstrip (label);
       if (!terminal)
         g_strstrip (value);
@@ -573,17 +793,37 @@ edit_pin (Pins *pins, Pin *old)
         }
 
       g_autofree gchar *id = old ? g_strdup (old->id) : g_uuid_string_random ();
-      g_autoptr (GSubprocess) running = old && old->process && g_strcmp0 (old->target, value) == 0 ? g_object_ref (old->process) : NULL;
+      g_autoptr (GSubprocess) running = old && old->process && g_strcmp0 (old->target, value) == 0
+                                      && g_strcmp0 (old->run_as, username) == 0 ? g_object_ref (old->process) : NULL;
       Pin next = { .pins = pins, .id = id, .title = label, .target = value, .cwd = directory,
-                   .terminal = terminal, .autostart = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (startup)),
+                   .run_as = username, .terminal = terminal,
+                   .autostart = !username && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (startup)),
                    .restore_geometry = !legacy_web && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields.enable)),
                    .x = gtk_spin_button_get_value_as_int (fields.x), .y = gtk_spin_button_get_value_as_int (fields.y),
                    .width = gtk_spin_button_get_value_as_int (fields.width), .height = gtk_spin_button_get_value_as_int (fields.height) };
       g_autoptr (GError) error = NULL;
+      if (username)
+        {
+          g_auto (GStrv) command = run_as_command (&next, &error);
+          if (!command)
+            {
+              show_error (pins, _("Check the pinned application"), error->message);
+              continue;
+            }
+        }
       if ((next.autostart || (old && old->autostart)) && !set_autostart (&next, next.autostart, &error))
         {
           show_error (pins, _("Could not update autostart"), error->message);
           continue;
+        }
+      for (guint i = 0; i < captured->len; i++)
+        {
+          PinGeometry *geometry = &g_array_index (captured, PinGeometry, i);
+          geometry->pin->x = geometry->x;
+          geometry->pin->y = geometry->y;
+          geometry->pin->width = geometry->width;
+          geometry->pin->height = geometry->height;
+          geometry->pin->restore_geometry = TRUE;
         }
       guint position = pins->items->len;
       if (old && g_ptr_array_find (pins->items, old, &position))
@@ -597,6 +837,7 @@ edit_pin (Pins *pins, Pin *old)
       pin->title = g_steal_pointer (&label);
       pin->target = g_steal_pointer (&value);
       pin->cwd = g_steal_pointer (&directory);
+      pin->run_as = g_steal_pointer (&username);
       pin->process = g_steal_pointer (&running);
       g_ptr_array_insert (pins->items, position, pin);
       make_button (pin);
@@ -732,7 +973,10 @@ tasklist_pins_new (XfcePanelPlugin *plugin)
           pin->target = g_key_file_get_string (file, order[i], "target", NULL);
           pin->cwd = g_key_file_get_string (file, order[i], "cwd", NULL);
           pin->terminal = g_key_file_get_boolean (file, order[i], "terminal", NULL);
-          pin->autostart = g_key_file_get_boolean (file, order[i], "autostart", NULL);
+          pin->run_as = g_key_file_get_string (file, order[i], "run-as", NULL);
+          if (pin->run_as && !*pin->run_as)
+            g_clear_pointer (&pin->run_as, g_free);
+          pin->autostart = !pin->run_as && g_key_file_get_boolean (file, order[i], "autostart", NULL);
           gsize count = 0;
           g_autofree gint *geometry = g_key_file_get_integer_list (file, order[i], "geometry", &count, NULL);
           if (geometry && count == 4 && geometry[2] > 0 && geometry[3] > 0)
