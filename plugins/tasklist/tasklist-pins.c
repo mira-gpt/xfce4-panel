@@ -19,8 +19,10 @@ typedef struct
 {
   GtkWidget *box;
   GtkWidget *editor;
+  GtkWidget *end_divider;
   GWeakRef tasklist;
   GPtrArray *items;
+  GtkCssProvider *divider_style;
   gchar *path;
   WnckScreen *screen;
   gboolean show_dividers, collapse_on_mouseout, signal_events, taskbar_hovered;
@@ -400,15 +402,16 @@ static void
 refresh_pin_visibility (Pins *pins)
 {
   WnckWorkspace *active = pins->screen ? wnck_screen_get_active_workspace (pins->screen) : NULL;
-  gboolean previous_visible = FALSE;
+  gboolean has_visible_pin = FALSE;
   for (guint i = 0; i < pins->items->len; i++)
     {
       Pin *pin = g_ptr_array_index (pins->items, i);
       gboolean visible = pin_on_workspace (pin, active);
       gtk_widget_set_visible (pin->button, visible);
-      gtk_widget_set_visible (pin->divider, visible && previous_visible && pins->show_dividers);
-      previous_visible |= visible;
+      gtk_widget_set_visible (pin->divider, visible && pins->show_dividers);
+      has_visible_pin |= visible;
     }
+  gtk_widget_set_visible (pins->end_divider, has_visible_pin && pins->show_dividers);
 }
 
 static void
@@ -912,21 +915,29 @@ save_pins (Pins *pins)
 }
 
 static void
+layout_divider (GtkWidget *divider, gboolean horizontal)
+{
+  gtk_orientable_set_orientation (GTK_ORIENTABLE (divider),
+                                  horizontal ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
+  gtk_widget_set_margin_start (divider, horizontal ? 2 : 4);
+  gtk_widget_set_margin_end (divider, horizontal ? 2 : 4);
+  gtk_widget_set_margin_top (divider, horizontal ? 4 : 2);
+  gtk_widget_set_margin_bottom (divider, horizontal ? 4 : 2);
+}
+
+static void
 layout_pins (Pins *pins)
 {
   gboolean horizontal = gtk_orientable_get_orientation (GTK_ORIENTABLE (pins->box)) == GTK_ORIENTATION_HORIZONTAL;
   for (guint i = 0; i < pins->items->len; i++)
     {
       Pin *pin = g_ptr_array_index (pins->items, i);
-      gtk_orientable_set_orientation (GTK_ORIENTABLE (pin->divider),
-                                      horizontal ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
-      gtk_widget_set_margin_start (pin->divider, horizontal ? 2 : 4);
-      gtk_widget_set_margin_end (pin->divider, horizontal ? 2 : 4);
-      gtk_widget_set_margin_top (pin->divider, horizontal ? 4 : 2);
-      gtk_widget_set_margin_bottom (pin->divider, horizontal ? 4 : 2);
+      layout_divider (pin->divider, horizontal);
       gtk_box_reorder_child (GTK_BOX (pins->box), pin->divider, 2 * i + 1);
       gtk_box_reorder_child (GTK_BOX (pins->box), pin->button, 2 * i + 2);
     }
+  layout_divider (pins->end_divider, horizontal);
+  gtk_box_reorder_child (GTK_BOX (pins->box), pins->end_divider, -1);
   refresh_pin_visibility (pins);
 }
 
@@ -1367,8 +1378,8 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   fields->workspaces = entry (GTK_GRID (grid), 12, _("Show in _workspaces"), workspace_list ? workspace_list : "");
   atk_object_set_name (gtk_widget_get_accessible (fields->workspaces), _("Show in workspaces"));
   gtk_entry_set_max_length (GTK_ENTRY (fields->workspaces), 512);
-  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->workspaces), _("All workspaces"));
-  gtk_widget_set_tooltip_text (fields->workspaces, _("Comma-separated workspace numbers starting at 1, e.g. 1,2,3. Leave empty to show everywhere."));
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->workspaces), _("e.g. 1,2,4 (empty = all workspaces)"));
+  gtk_widget_set_tooltip_text (fields->workspaces, _("Comma-separated workspace numbers starting at 1, e.g. 1,2,4. Leave empty to show everywhere."));
   GtkWidget *tip = gtk_label_new (_("Tip 1: You can keep using the panel while this dialog is open. Save to apply your changes."));
   gtk_label_set_xalign (GTK_LABEL (tip), 0);
   gtk_label_set_line_wrap (GTK_LABEL (tip), TRUE);
@@ -1610,6 +1621,18 @@ pin_menu (GtkWidget *button, GdkEventButton *event, Pin *pin)
   return TRUE;
 }
 
+static GtkWidget *
+make_pin_divider (Pins *pins)
+{
+  GtkWidget *divider = gtk_separator_new (GTK_ORIENTATION_VERTICAL);
+  gtk_style_context_add_provider (gtk_widget_get_style_context (divider),
+                                  GTK_STYLE_PROVIDER (pins->divider_style),
+                                  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  gtk_widget_set_no_show_all (divider, TRUE);
+  gtk_box_pack_start (GTK_BOX (pins->box), divider, FALSE, FALSE, 0);
+  return divider;
+}
+
 static void
 make_button (Pin *pin)
 {
@@ -1654,9 +1677,7 @@ make_button (Pin *pin)
   gtk_container_add (GTK_CONTAINER (pin->button), row);
   gtk_box_pack_start (GTK_BOX (row), image, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (row), pin->title_revealer, FALSE, FALSE, 0);
-  pin->divider = gtk_separator_new (GTK_ORIENTATION_VERTICAL);
-  gtk_widget_set_no_show_all (pin->divider, TRUE);
-  gtk_box_pack_start (GTK_BOX (pin->pins->box), pin->divider, FALSE, FALSE, 0);
+  pin->divider = make_pin_divider (pin->pins);
   gtk_box_pack_start (GTK_BOX (pin->pins->box), pin->button, FALSE, FALSE, 0);
   gtk_drag_source_set (pin->button, GDK_BUTTON1_MASK, pin_drag, G_N_ELEMENTS (pin_drag), GDK_ACTION_MOVE);
   gtk_drag_dest_set (pin->button, GTK_DEST_DEFAULT_ALL, pin_drag, G_N_ELEMENTS (pin_drag), GDK_ACTION_MOVE);
@@ -1771,6 +1792,7 @@ pins_free (gpointer data)
   cancel_title_preview (pins);
   g_weak_ref_clear (&pins->tasklist);
   g_ptr_array_unref (pins->items);
+  g_clear_object (&pins->divider_style);
   g_free (pins->path);
   g_free (pins);
 }
@@ -1786,6 +1808,10 @@ tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist, GtkWidget *hove
   g_weak_ref_init (&pins->tasklist, G_OBJECT (tasklist));
   pins->box = box;
   pins->items = g_ptr_array_new_with_free_func (pin_free);
+  pins->divider_style = gtk_css_provider_new ();
+  gtk_css_provider_load_from_data (pins->divider_style,
+                                  "separator { background-image: none; background-color: alpha(currentColor, 0.65); }",
+                                  -1, NULL);
   pins->path = g_strconcat (location, ".pins", NULL);
   pins->show_dividers = TRUE;
   g_object_set_data_full (G_OBJECT (box), "tasklist-pins", pins, pins_free);
@@ -1802,6 +1828,7 @@ tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist, GtkWidget *hove
   gtk_box_pack_start (GTK_BOX (box), add, FALSE, FALSE, 0);
   g_signal_connect (add, "clicked", G_CALLBACK (add_application), pins);
   gtk_widget_show_all (add);
+  pins->end_divider = make_pin_divider (pins);
 
   g_autoptr (GKeyFile) file = g_key_file_new ();
   if (g_key_file_load_from_file (file, pins->path, G_KEY_FILE_NONE, NULL))

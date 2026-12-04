@@ -145,6 +145,37 @@ def assert_pin_gap(left, right, divided):
         time.sleep(.1)
 
 
+def assert_divider_contrast(left, right):
+    a = find(left, "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    x = a.x + a.width
+    gap = pin_gap(left, right)
+    deadline = time.monotonic() + 2
+    while True:
+        sample = Gdk.pixbuf_get_from_window(Gdk.get_default_root_window(),
+                                            x, a.y + a.height // 2, gap, 1)
+        pixels = sample.get_pixels()
+        channels = sample.get_n_channels()
+        background = pixels[:3]
+        delta = max(abs(pixels[i + c] - background[c])
+                    for i in range(0, gap * channels, channels) for c in range(3))
+        if delta >= 48:
+            return
+        assert time.monotonic() < deadline, f"Divider contrast too low: {delta}"
+        time.sleep(.04)
+
+
+def assert_panel_divider_count(expected):
+    deadline = time.monotonic() + 3
+    panel = find("xfce4-panel", "application")
+    while True:
+        count = sum(node.getRoleName() == "separator" and node.getState().contains(pyatspi.STATE_SHOWING)
+                    for node in nodes(panel))
+        if count == expected:
+            return
+        assert time.monotonic() < deadline, (count, expected)
+        time.sleep(.1)
+
+
 def assert_pin_width(button, collapsed_width, expanded):
     deadline = time.monotonic() + 4
     while True:
@@ -242,6 +273,9 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     click(SIGNAL_EVENTS, "check box")
     click("Save", "push button")
     assert_pin_gap("true", "Panel smoke terminal", True)
+    assert_pin_gap(ADD_BUTTON, "true", True)
+    assert_divider_contrast("true", "Panel smoke terminal")
+    assert_panel_divider_count(3)
     assert config_file().getboolean("LaunchPanel", "show-dividers")
     assert config_file().getboolean("LaunchPanel", "signal-events")
     print("The global divider setting survived restart and could be re-enabled from another pin.")
@@ -446,6 +480,8 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     print("Missing terminal command produced a visible error dialog.")
     sys.exit(0)
 
+find(ADD_BUTTON, "push button")
+assert_panel_divider_count(0)
 click(ADD_BUTTON)
 dialog = find(ADD_DIALOG, "dialog")
 assert_centered(dialog)
@@ -601,6 +637,8 @@ target = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
 assert persisted_titles() == ["Panel smoke terminal", "true"]
 assert_pin_positions("Panel smoke terminal", "true")
 assert_pin_gap("Panel smoke terminal", "true", True)
+assert_pin_gap(ADD_BUTTON, "Panel smoke terminal", True)
+assert_panel_divider_count(3)
 print("The new pin went at the far right.")
 subprocess.run(["xdotool", "mousemove", str(source.x + source.width // 2), str(source.y + source.height // 2),
                 "mousedown", "1", "sleep", ".1", "mousemove", str(source.x - 12), str(source.y + source.height // 2),
@@ -624,6 +662,7 @@ open_pin_editor("true")
 click(SHOW_DIVIDERS, "check box")
 click("Save", "push button")
 assert_pin_gap("true", "Panel smoke terminal", False)
+assert_panel_divider_count(0)
 assert not config_file().getboolean("LaunchPanel", "show-dividers")
 open_pin_editor("true")
 click(COLLAPSE_ON_MOUSEOUT, "check box")

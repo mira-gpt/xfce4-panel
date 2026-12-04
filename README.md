@@ -15,9 +15,9 @@ pins appear at the end of LaunchPanel, can be reordered by dragging, and remembe
 order. Right-click a pin to close its window, edit it, or remove it from
 LaunchPanel. Closing a window keeps its pin. You can
 still use the taskbar and open existing pins while the editor is open.
-**Global → Show vertical dividers** adds a separator between pins, keeping
-each icon and title together. It is enabled by default and saved per
-LaunchPanel instance.
+**Global → Show vertical dividers** puts separators between pins and at
+both ends of the visible pin group, keeping each icon and title together.
+It is enabled by default and saved per LaunchPanel instance.
 **Global → Collapse on mouseout** keeps the icons visible and slides the
 titles of running pins in together when the pointer enters this Window
 Buttons area, including over the regular task buttons. It slides them out
