@@ -1309,7 +1309,7 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (show_dividers), pins->show_dividers);
   GtkWidget *collapse_on_mouseout = gtk_check_button_new_with_mnemonic (_("Collapse on _mouseout"));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (collapse_on_mouseout), pins->collapse_on_mouseout);
-  gtk_widget_set_tooltip_text (collapse_on_mouseout, _("Show running pin titles together while the pointer is over the taskbar."));
+  gtk_widget_set_tooltip_text (collapse_on_mouseout, _("Show running pin titles together while the pointer is over LaunchPanel."));
   GtkWidget *signal_events = gtk_check_button_new_with_mnemonic (_("_Signal events (blink)"));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (signal_events), pins->signal_events);
   gtk_widget_set_tooltip_text (signal_events, _("Briefly highlight a pin when its window requests attention."));

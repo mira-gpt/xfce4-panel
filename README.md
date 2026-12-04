@@ -19,9 +19,9 @@ still use the taskbar and open existing pins while the editor is open.
 both ends of the visible pin group, keeping each icon and title together.
 It is enabled by default and saved per LaunchPanel instance.
 **Global → Collapse on mouseout** keeps the icons visible and slides the
-titles of running pins in together when the pointer enters this Window
-Buttons area, including over the regular task buttons. It slides them out
-when the pointer leaves. Pins without a running window stay icon-only.
+titles of running pins in together when the pointer enters LaunchPanel.
+It slides them out when the pointer leaves, including when it moves to
+the regular Window Buttons. Pins without a running window stay icon-only.
 Starting a new app from a pin or switching workspaces also previews the
 titles briefly; it does not open them periodically.
 It is off by default, so running titles remain visible unless you opt in.

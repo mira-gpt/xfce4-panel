@@ -61,7 +61,6 @@ struct _TasklistPlugin
   GtkWidget     *tasklist;
   GtkWidget     *handle;
   GtkWidget     *box;
-  GtkWidget     *hover_area;
 };
 
 
@@ -111,12 +110,7 @@ tasklist_plugin_init (TasklistPlugin *plugin)
   /* create widgets */
   box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   plugin->box = box;
-  plugin->hover_area = gtk_event_box_new ();
-  gtk_widget_add_events (plugin->hover_area,
-                         GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_POINTER_MOTION_MASK);
-  gtk_container_add (GTK_CONTAINER (plugin->hover_area), box);
-  gtk_container_add (GTK_CONTAINER (plugin), plugin->hover_area);
-  gtk_widget_show (plugin->hover_area);
+  gtk_container_add (GTK_CONTAINER (plugin), box);
   g_object_bind_property (G_OBJECT (plugin), "orientation",
                           G_OBJECT (box), "orientation",
                           G_BINDING_SYNC_CREATE);
@@ -173,11 +167,16 @@ tasklist_plugin_construct (XfcePanelPlugin *panel_plugin)
                          properties, FALSE);
 
   /* show the tasklist */
-  GtkWidget *pins = tasklist_pins_new (panel_plugin, plugin->tasklist, plugin->hover_area);
+  GtkWidget *pin_area = gtk_event_box_new ();
+  gtk_widget_add_events (pin_area,
+                         GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_POINTER_MOTION_MASK);
+  GtkWidget *pins = tasklist_pins_new (panel_plugin, plugin->tasklist, pin_area);
   g_object_set_data_full (G_OBJECT (plugin->tasklist), TASKLIST_PINS_WIDGET_KEY,
                           g_object_ref_sink (pins), g_object_unref);
-  gtk_box_pack_start (GTK_BOX (plugin->box), pins, FALSE, FALSE, 0);
-  gtk_box_reorder_child (GTK_BOX (plugin->box), pins, 1);
+  gtk_container_add (GTK_CONTAINER (pin_area), pins);
+  gtk_box_pack_start (GTK_BOX (plugin->box), pin_area, FALSE, FALSE, 0);
+  gtk_box_reorder_child (GTK_BOX (plugin->box), pin_area, 1);
+  gtk_widget_show (pin_area);
   gtk_widget_show (pins);
   gtk_widget_show (plugin->tasklist);
 }

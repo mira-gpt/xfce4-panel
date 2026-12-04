@@ -594,10 +594,20 @@ else:
 assert config_file().getboolean("LaunchPanel", "collapse-on-mouseout")
 subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
 assert_pin_width(button, closed_width, False)
-bounds = find("Panel smoke terminal", "toggle button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-subprocess.run(["xdotool", "mousemove", str(bounds.x + bounds.width // 2),
-                str(bounds.y + bounds.height // 2)], check=True)
+def hover_terminal_button(role):
+    bounds = find("Panel smoke terminal", role).queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    subprocess.run(["xdotool", "mousemove", str(bounds.x + bounds.width // 2),
+                    str(bounds.y + bounds.height // 2)], check=True)
+
+
+hover_terminal_button("toggle button")
+time.sleep(.2)
+assert_pin_width(button, closed_width, False)
+hover_terminal_button("push button")
 assert_pin_width(button, closed_width, True)
+hover_terminal_button("toggle button")
+assert_pin_width(button, closed_width, False)
+print("Only LaunchPanel hover expanded the pin; moving to regular Window Buttons collapsed it.")
 subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
 assert_pin_width(button, closed_width, False)
 assert_pin_pulse(button, lambda: subprocess.run(["wmctrl", "-c", "Panel smoke terminal"], check=True))
@@ -615,7 +625,7 @@ click("Save", "push button")
 button = find("Panel smoke terminal", "push button")
 subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
 assert_pin_width(button, closed_width, True)
-print("Entering over a regular task button expanded the pin; mouseout collapsed it.")
+print("Turning off collapse on mouseout kept the running title visible.")
 
 subprocess.run(["wmctrl", "-r", "Panel smoke terminal", "-e", "0,140,110,640,420"], check=True)
 time.sleep(.4)
