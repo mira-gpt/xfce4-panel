@@ -1869,7 +1869,7 @@ tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist, GtkWidget *hove
   gtk_css_provider_load_from_data (pins->divider_style,
                                   "separator { background-image: none; background-color: alpha(currentColor, 0.65); }",
                                   -1, NULL);
-  pins->path = g_strconcat (location, ".pins", NULL);
+  pins->path = g_steal_pointer (&location);
   pins->show_dividers = TRUE;
   g_object_set_data_full (G_OBJECT (box), "tasklist-pins", pins, pins_free);
   g_object_bind_property (G_OBJECT (plugin), "orientation", G_OBJECT (box), "orientation", G_BINDING_SYNC_CREATE);

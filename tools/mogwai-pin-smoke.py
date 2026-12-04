@@ -111,7 +111,7 @@ def assert_centered(dialog):
 
 
 def config_file():
-    path, = (Path(os.environ["XDG_CONFIG_HOME"]) / "xfce4" / "panel").glob("*.pins")
+    path = Path(os.environ["XDG_CONFIG_HOME"]) / "xfce4" / "panel" / "tasklist-1.rc"
     config = configparser.ConfigParser(interpolation=None)
     config.read(path)
     return config

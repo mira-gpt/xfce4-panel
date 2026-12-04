@@ -36,6 +36,8 @@ if [[ ${2:-} == check-maximized ]]; then
   exit
 fi
 /usr/bin/python3 "$(dirname "$0")/mogwai-pin-smoke.py"
+test "$(stat -c '%a' "$XDG_CONFIG_HOME/xfce4/panel/tasklist-1.rc")" = 600
+test ! -e "$XDG_CONFIG_HOME/xfce4/panel/tasklist-1.rc.pins"
 grep -q '^Exec=.*--working-directory=/tmp' "$XDG_CONFIG_HOME"/autostart/xfce-panel-pin-*.desktop
 test "$(stat -c '%a' "$XDG_CONFIG_HOME"/autostart/xfce-panel-pin-*.desktop)" = 600
 timeout 3 "$panel" --quit

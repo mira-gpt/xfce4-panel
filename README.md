@@ -28,6 +28,14 @@ It is off by default, so running titles remain visible unless you opt in.
 An already collapsed pin briefly lights up when its window closes.
 **Global → Signal events (blink)** also highlights visible pins whose windows
 request attention. That option is off by default.
+
+Pins, their order, and the Global options are stored in the standard Xfce
+panel file `~/.config/xfce4/panel/tasklist-<id>.rc`, which Xfce Panel Profiles
+includes with the panel layout. Back up `~/.config/autostart/xfce-panel-pin-*.desktop`
+and any custom wrapper scripts separately. If upgrading an earlier local build,
+copy its `.rc.pins` file to `.rc` once before starting the new panel; leave an
+existing `.rc` in place.
+
 **Prevent closing (sometimes)** blocks Window Buttons and LaunchPanel close actions for
 windows matching a pin. It does not intercept the window manager's title bar
 or shortcuts, app menus, crashes, or process termination.
