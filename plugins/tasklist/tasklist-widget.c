@@ -1871,6 +1871,12 @@ xfce_tasklist_active_workspace_changed (WnckScreen    *screen,
   g_list_free (windows);
 }
 
+void
+xfce_tasklist_refresh_visibility (XfceTasklist *tasklist)
+{
+  if (tasklist->screen)
+    xfce_tasklist_active_workspace_changed (tasklist->screen, NULL, tasklist);
+}
 
 
 static void
@@ -2558,6 +2564,13 @@ xfce_tasklist_wireframe_update (XfceTasklist      *tasklist,
  * Tasklist Buttons
  **/
 static inline gboolean
+xfce_tasklist_child_launchpanel_only (XfceTasklistChild *child)
+{
+  GtkWidget *pins = g_object_get_data (G_OBJECT (child->tasklist), TASKLIST_PINS_WIDGET_KEY);
+  return tasklist_pins_hide_from_tasklist (pins, child->window);
+}
+
+static inline gboolean
 xfce_tasklist_button_visible (XfceTasklistChild *child,
                               WnckWorkspace     *active_ws)
 {
@@ -2570,6 +2583,9 @@ xfce_tasklist_button_visible (XfceTasklistChild *child,
   panel_return_val_if_fail (XFCE_IS_TASKLIST (tasklist), FALSE);
   panel_return_val_if_fail (WNCK_IS_WINDOW (child->window), FALSE);
   panel_return_val_if_fail (GDK_IS_DISPLAY (tasklist->display), FALSE);
+
+  if (xfce_tasklist_child_launchpanel_only (child))
+    return FALSE;
 
   if (xfce_tasklist_filter_monitors (tasklist))
     {
@@ -2861,7 +2877,14 @@ xfce_tasklist_button_name_changed (WnckWindow        *window,
   /* if window is null, we have not inserted the button the in
    * tasklist, so no need to sort, because we insert with sorting */
   if (window != NULL)
-    xfce_tasklist_sort (child->tasklist, FALSE);
+    {
+      XfceTasklist *tasklist = child->tasklist;
+      GtkWidget *pins = g_object_get_data (G_OBJECT (tasklist), TASKLIST_PINS_WIDGET_KEY);
+      xfce_tasklist_sort (tasklist, FALSE);
+      if (tasklist->screen && !xfce_taskbar_is_locked (tasklist) && tasklist_pins_has_title_filter (pins))
+        gtk_widget_set_visible (child->button,
+                                xfce_tasklist_button_visible (child, wnck_screen_get_active_workspace (tasklist->screen)));
+    }
 }
 
 
@@ -2907,7 +2930,8 @@ xfce_tasklist_button_state_changed (WnckWindow        *window,
     {
       if (G_UNLIKELY (child->tasklist->only_minimized))
         {
-          if (PANEL_HAS_FLAG (new_state, WNCK_WINDOW_STATE_MINIMIZED))
+          if (PANEL_HAS_FLAG (new_state, WNCK_WINDOW_STATE_MINIMIZED)
+              && !xfce_tasklist_child_launchpanel_only (child))
             gtk_widget_show (child->button);
           else
             gtk_widget_hide (child->button);
@@ -2943,7 +2967,8 @@ xfce_tasklist_button_state_changed (WnckWindow        *window,
            * in case the window is not in the current workspace */
           active_ws = wnck_screen_get_active_workspace (child->tasklist->screen);
           if (child->tasklist->all_blinking && blink
-              && !xfce_tasklist_button_visible (child, active_ws))
+              && !xfce_tasklist_button_visible (child, active_ws)
+              && !xfce_tasklist_child_launchpanel_only (child))
             {
               gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (child->button), FALSE);
               gtk_widget_show (child->button);
@@ -3200,12 +3225,36 @@ xfce_tasklist_button_menu_destroy (GtkWidget         *menu,
 
 
 
+static gboolean
+xfce_tasklist_child_prevents_close (XfceTasklistChild *child)
+{
+  GtkWidget *pins = g_object_get_data (G_OBJECT (child->tasklist), TASKLIST_PINS_WIDGET_KEY);
+  return tasklist_pins_prevents_close (pins, child->window);
+}
+
+static void
+xfce_tasklist_hide_menu_close (GtkWidget *item, gpointer data)
+{
+  if (!GTK_IS_MENU_ITEM (item))
+    return;
+  const gchar *label = gtk_menu_item_get_label (GTK_MENU_ITEM (item));
+  if (g_strcmp0 (label, g_dgettext ("libwnck-3.0", "_Close")) == 0
+      || g_strcmp0 (label, "_Close") == 0)
+    {
+      // libwnck refreshes sensitivity on state changes, but does not reshow Close.
+      gtk_widget_set_no_show_all (item, TRUE);
+      gtk_widget_hide (item);
+    }
+}
+
 static GtkWidget *
 xfce_tasklist_button_window_menu (XfceTasklistChild *child,
                                  gboolean          launch_new_instance)
 {
   GtkWidget *menu = wnck_action_menu_new (child->window);
   GtkWidget *pins = g_object_get_data (G_OBJECT (child->tasklist), TASKLIST_PINS_WIDGET_KEY);
+  if (xfce_tasklist_child_prevents_close (child))
+    gtk_container_foreach (GTK_CONTAINER (menu), xfce_tasklist_hide_menu_close, NULL);
   if (launch_new_instance)
     xfce_tasklist_button_add_launch_new_instance_item (child, menu, FALSE);
   if (pins)
@@ -3289,6 +3338,8 @@ xfce_tasklist_button_button_release_event (GtkWidget         *button,
               break;
 
             case XFCE_TASKLIST_MIDDLE_CLICK_CLOSE_WINDOW:
+              if (xfce_tasklist_child_prevents_close (child))
+                return TRUE;
               if (child->type == CHILD_TYPE_GROUP_MENU
                   && GTK_IS_MENU_ITEM (button))
                 xfce_tasklist_group_button_menu_close (button, child, event->time);
@@ -3856,7 +3907,8 @@ xfce_tasklist_group_button_menu_close_all (XfceTasklistChild *group_child)
           && child->type == CHILD_TYPE_GROUP_MENU)
         {
           panel_return_if_fail (WNCK_IS_WINDOW (child->window));
-          wnck_window_close (child->window, gtk_get_current_event_time ());
+          if (!xfce_tasklist_child_prevents_close (child))
+            wnck_window_close (child->window, gtk_get_current_event_time ());
         }
     }
 }

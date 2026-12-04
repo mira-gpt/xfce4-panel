@@ -167,7 +167,7 @@ tasklist_plugin_construct (XfcePanelPlugin *panel_plugin)
                          properties, FALSE);
 
   /* show the tasklist */
-  GtkWidget *pins = tasklist_pins_new (panel_plugin);
+  GtkWidget *pins = tasklist_pins_new (panel_plugin, plugin->tasklist);
   g_object_set_data_full (G_OBJECT (plugin->tasklist), TASKLIST_PINS_WIDGET_KEY,
                           g_object_ref_sink (pins), g_object_unref);
   gtk_box_pack_start (GTK_BOX (plugin->box), pins, FALSE, FALSE, 0);

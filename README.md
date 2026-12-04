@@ -11,10 +11,29 @@ style properties and hidden Xfconf settings.
 ### LaunchPanel (experimental patch)
 
 LaunchPanel adds a **+** button to **Window Buttons**. New app and terminal
-pins appear to its right, can be reordered by dragging, and remember their
+pins appear at the end of LaunchPanel, can be reordered by dragging, and remember their
 order. Right-click a pin to close its window, edit it, or remove it from
 LaunchPanel. Closing a window keeps its pin. You can
 still use the taskbar and open existing pins while the editor is open.
+**Global → Show vertical dividers** adds a separator between pins, keeping
+each icon and title together. It is enabled by default and saved per
+LaunchPanel instance.
+**Global → Collapse on mouseout** keeps the icon visible and slides the
+running pin's title in on hover and out when the pointer leaves. It is
+off by default, so running titles remain visible unless you opt in.
+An already collapsed pin briefly lights up when its window closes.
+**Global → Signal events (blink)** also highlights visible pins whose windows
+request attention. That option is off by default.
+**Prevent closing (sometimes)** blocks Window Buttons and LaunchPanel close actions for
+windows matching a pin. It does not intercept the window manager's title bar
+or shortcuts, app menus, crashes, or process termination.
+**Show only in LaunchPanel** hides matching windows from this panel's normal
+Window Buttons, including grouped entries. The expanded title is bold.
+The pin and Alt+Tab still work.
+**Show in workspaces** accepts workspace numbers starting at 1 (e.g.
+`1,2,3`). Leave it blank to show the pin everywhere. This setting does not move
+windows. If a pin is hidden on the current workspace, **Show only in
+LaunchPanel** no longer hides its regular task button there.
 Right-click a running window in Window Buttons and choose **Add to LaunchPanel…**
 to prefill its title and launcher. Review the fields and save to add the pin.
 

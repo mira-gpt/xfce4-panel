@@ -13,14 +13,17 @@
 #include <libwnck/libwnck.h>
 #include <common/panel-private.h>
 #include "tasklist-pins.h"
+#include "tasklist-widget.h"
 
 typedef struct
 {
   GtkWidget *box;
   GtkWidget *editor;
+  GWeakRef tasklist;
   GPtrArray *items;
   gchar *path;
   WnckScreen *screen;
+  gboolean show_dividers, collapse_on_mouseout, signal_events;
 } Pins;
 
 typedef struct
@@ -29,13 +32,16 @@ typedef struct
   gchar *id, *title, *target, *cwd, *run_as;
   gchar *wrapper, *title_pattern;
   GRegex *title_regex;
-  gboolean terminal, keep_open, autostart, link_opened;
-  gboolean restore_geometry;
+  GArray *workspaces;
+  gboolean terminal, keep_open, autostart, link_opened, prevent_close, launchpanel_only;
+  gboolean restore_geometry, title_available;
   gint x, y, width, height;
   gint64 launching_until;
+  gulong window_xid;
+  guint pulse_timeout;
   GSubprocess *process;
   GDesktopAppInfo *application;
-  GtkWidget *button, *label;
+  GtkWidget *button, *label, *title_revealer, *divider;
 } Pin;
 
 static const GtkTargetEntry pin_drag[] = {{ "application/x-xfce-tasklist-pin", GTK_TARGET_SAME_APP, 0 }};
@@ -238,10 +244,10 @@ pin_argv (Pin *pin, const gchar *status_path, GError **error)
 }
 
 static WnckWindow *
-pin_window (Pin *pin)
+find_pin_window (Pin *pin, WnckWindow *only)
 {
   gboolean terminal = uses_terminal (pin);
-  if (!pin->pins->screen || (!terminal && is_web (pin->target))
+  if ((!only && !pin->pins->screen) || (!terminal && is_web (pin->target))
       || (pin->title_pattern && !pin->title_regex))
     return NULL;
 
@@ -257,7 +263,9 @@ pin_window (Pin *pin)
     expected = fallback;
 
   WnckWindow *minimized = NULL;
-  for (GList *item = g_list_last (wnck_screen_get_windows_stacked (pin->pins->screen)); item; item = item->prev)
+  GList selected = { .data = only };
+  GList *windows = only ? &selected : g_list_last (wnck_screen_get_windows_stacked (pin->pins->screen));
+  for (GList *item = windows; item; item = item->prev)
     {
       WnckWindow *window = item->data;
       const gchar *klass = wnck_window_get_class_group_name (window);
@@ -271,13 +279,160 @@ pin_window (Pin *pin)
           && (!pin->title_regex || (name && g_regex_match (pin->title_regex, name, 0, NULL)))
           && (!role || g_strcmp0 (role, wnck_window_get_role (window)) == 0))
         {
-          if (!wnck_window_is_minimized (window))
+          if (only || !wnck_window_is_minimized (window))
             return window;
           if (!minimized)
             minimized = window;
         }
     }
   return minimized;
+}
+
+static WnckWindow *
+pin_window (Pin *pin)
+{
+  return find_pin_window (pin, NULL);
+}
+
+static GArray *
+parse_workspaces (const gchar *text)
+{
+  g_autoptr (GArray) numbers = g_array_new (FALSE, FALSE, sizeof (guint));
+  g_autofree gchar *trimmed = g_strdup (text ? text : "");
+  if (*g_strstrip (trimmed))
+    {
+      g_auto (GStrv) parts = g_strsplit (trimmed, ",", -1);
+      for (guint i = 0; parts[i]; i++)
+        {
+          guint64 number;
+          if (!g_ascii_string_to_unsigned (g_strstrip (parts[i]), 10, 1, G_MAXINT, &number, NULL))
+            return NULL;
+          guint index = (guint) number;
+          gboolean duplicate = FALSE;
+          for (guint j = 0; j < numbers->len; j++)
+            if (g_array_index (numbers, guint, j) == index)
+              {
+                duplicate = TRUE;
+                break;
+              }
+          if (!duplicate)
+            g_array_append_val (numbers, index);
+        }
+    }
+  return g_steal_pointer (&numbers);
+}
+
+static gchar *
+workspace_csv (const Pin *pin)
+{
+  GString *csv = g_string_new (NULL);
+  for (guint i = 0; pin->workspaces && i < pin->workspaces->len; i++)
+    g_string_append_printf (csv, "%s%u", i ? "," : "", g_array_index (pin->workspaces, guint, i));
+  return g_string_free (csv, FALSE);
+}
+
+static gboolean
+pin_on_workspace (const Pin *pin, WnckWorkspace *workspace)
+{
+  if (!workspace || !pin->workspaces || !pin->workspaces->len)
+    return TRUE;
+  guint number = (guint) wnck_workspace_get_number (workspace) + 1;
+  for (guint i = 0; i < pin->workspaces->len; i++)
+    if (g_array_index (pin->workspaces, guint, i) == number)
+      return TRUE;
+  return FALSE;
+}
+
+gboolean
+tasklist_pins_prevents_close (GtkWidget *box, WnckWindow *window)
+{
+  if (!window)
+    return FALSE;
+  Pins *pins = box ? g_object_get_data (G_OBJECT (box), "tasklist-pins") : NULL;
+  for (guint i = 0; pins && i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      if (pin->prevent_close && find_pin_window (pin, window))
+        return TRUE;
+    }
+  return FALSE;
+}
+
+gboolean
+tasklist_pins_hide_from_tasklist (GtkWidget *box, WnckWindow *window)
+{
+  if (!window)
+    return FALSE;
+  Pins *pins = box ? g_object_get_data (G_OBJECT (box), "tasklist-pins") : NULL;
+  WnckWorkspace *active = wnck_screen_get_active_workspace (wnck_window_get_screen (window));
+  for (guint i = 0; pins && i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      if (pin->launchpanel_only && pin_on_workspace (pin, active) && find_pin_window (pin, window))
+        return TRUE;
+    }
+  return FALSE;
+}
+
+gboolean
+tasklist_pins_has_title_filter (GtkWidget *box)
+{
+  Pins *pins = box ? g_object_get_data (G_OBJECT (box), "tasklist-pins") : NULL;
+  for (guint i = 0; pins && i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      if (pin->launchpanel_only && pin->title_regex)
+        return TRUE;
+    }
+  return FALSE;
+}
+
+static void
+refresh_tasklist (Pins *pins)
+{
+  g_autoptr (GObject) tasklist = g_weak_ref_get (&pins->tasklist);
+  if (tasklist)
+    xfce_tasklist_refresh_visibility (XFCE_TASKLIST (tasklist));
+}
+
+static void
+refresh_pin_visibility (Pins *pins)
+{
+  WnckWorkspace *active = pins->screen ? wnck_screen_get_active_workspace (pins->screen) : NULL;
+  gboolean previous_visible = FALSE;
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      gboolean visible = pin_on_workspace (pin, active);
+      gtk_widget_set_visible (pin->button, visible);
+      gtk_widget_set_visible (pin->divider, visible && previous_visible && pins->show_dividers);
+      previous_visible |= visible;
+    }
+}
+
+static void
+workspace_changed (WnckScreen *screen, WnckWorkspace *workspace, GtkWidget *box)
+{
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  refresh_pin_visibility (pins);
+  refresh_tasklist (pins);
+}
+
+static void
+update_pin_title (Pin *pin)
+{
+  gboolean hovered = (gtk_widget_get_state_flags (pin->button) & GTK_STATE_FLAG_PRELIGHT) != 0;
+  GtkRevealer *revealer = GTK_REVEALER (pin->title_revealer);
+  gtk_revealer_set_transition_duration (revealer, pin->pins->collapse_on_mouseout ? 120 : 0);
+  gtk_revealer_set_reveal_child (revealer,
+                                 pin->title_available && (!pin->pins->collapse_on_mouseout || hovered));
+}
+
+static void
+pin_state_flags_changed (GtkWidget *button, GtkStateFlags previous, Pin *pin)
+{
+  if ((previous ^ gtk_widget_get_state_flags (button)) & GTK_STATE_FLAG_PRELIGHT)
+    update_pin_title (pin);
 }
 
 static void
@@ -289,9 +444,14 @@ refresh_pins (GtkWidget *box)
       Pin *pin = g_ptr_array_index (pins->items, i);
       WnckWindow *window = pin_window (pin);
       gboolean minimized = window && wnck_window_is_minimized (window);
-      gtk_widget_set_visible (pin->label, pin->link_opened || window != NULL);
+      pin->window_xid = window ? wnck_window_get_xid (window) : 0;
+      pin->title_available = pin->link_opened || window != NULL;
+      update_pin_title (pin);
       gtk_widget_set_opacity (pin->button, minimized ? 0.55 : 1.0);
-      atk_object_set_description (gtk_widget_get_accessible (pin->button), minimized ? _("Minimized") : "");
+      const gchar *status = pin->launchpanel_only
+          ? (minimized ? _("Minimized; only in LaunchPanel") : _("Only in LaunchPanel"))
+          : (minimized ? _("Minimized") : "");
+      atk_object_set_description (gtk_widget_get_accessible (pin->button), status);
       if (window && pin->launching_until > g_get_monotonic_time ())
         {
           pin->launching_until = 0;
@@ -309,10 +469,51 @@ window_changed (WnckScreen *screen, WnckWindow *window, GtkWidget *box)
   refresh_pins (box);
 }
 
+static gboolean
+clear_pin_pulse (gpointer data)
+{
+  Pin *pin = data;
+  pin->pulse_timeout = 0;
+  gtk_style_context_remove_class (gtk_widget_get_style_context (pin->button), "launchpanel-pulse");
+  return G_SOURCE_REMOVE;
+}
+
+static void
+pulse_window_pins (GtkWidget *box, WnckWindow *window, gboolean collapsed_only)
+{
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  gulong xid = wnck_window_get_xid (window);
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      GtkRevealer *revealer = GTK_REVEALER (pin->title_revealer);
+      if (!gtk_widget_get_mapped (pin->button)
+          || (collapsed_only && (gtk_revealer_get_reveal_child (revealer)
+                                 || gtk_revealer_get_child_revealed (revealer)))
+          || (pin->window_xid != xid && !find_pin_window (pin, window)))
+        continue;
+      if (pin->pulse_timeout)
+        g_source_remove (pin->pulse_timeout);
+      gtk_style_context_add_class (gtk_widget_get_style_context (pin->button), "launchpanel-pulse");
+      pin->pulse_timeout = g_timeout_add (220, clear_pin_pulse, pin);
+    }
+}
+
+static void
+window_closed (WnckScreen *screen, WnckWindow *window, GtkWidget *box)
+{
+  pulse_window_pins (box, window, TRUE);
+  refresh_pins (box);
+}
+
 static void
 window_state_changed (WnckWindow *window, WnckWindowState changed,
                       WnckWindowState state, GtkWidget *box)
 {
+  const WnckWindowState attention = WNCK_WINDOW_STATE_DEMANDS_ATTENTION | WNCK_WINDOW_STATE_URGENT;
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  if (pins->signal_events && (state & attention) && !((state ^ changed) & attention))
+    pulse_window_pins (box, window, FALSE);
   if (changed & WNCK_WINDOW_STATE_MINIMIZED)
     refresh_pins (box);
 }
@@ -354,9 +555,12 @@ watch_windows (GtkWidget *box, Pins *pins)
       for (GList *item = wnck_screen_get_windows (pins->screen); item; item = item->next)
         watch_window (item->data, box);
       g_signal_connect_object (pins->screen, "window-opened", G_CALLBACK (window_opened), box, 0);
-      g_signal_connect_object (pins->screen, "window-closed", G_CALLBACK (window_changed), box, 0);
+      g_signal_connect_object (pins->screen, "window-closed", G_CALLBACK (window_closed), box, 0);
       g_signal_connect_object (pins->screen, "active-window-changed", G_CALLBACK (window_changed), box, 0);
+      g_signal_connect_object (pins->screen, "active-workspace-changed", G_CALLBACK (workspace_changed), box, 0);
+      g_signal_connect_object (pins->screen, "workspace-destroyed", G_CALLBACK (workspace_changed), box, 0);
     }
+  refresh_pin_visibility (pins);
   refresh_pins (box);
 }
 
@@ -567,6 +771,9 @@ static void
 save_pins (Pins *pins)
 {
   g_autoptr (GKeyFile) file = g_key_file_new ();
+  g_key_file_set_boolean (file, "LaunchPanel", "show-dividers", pins->show_dividers);
+  g_key_file_set_boolean (file, "LaunchPanel", "collapse-on-mouseout", pins->collapse_on_mouseout);
+  g_key_file_set_boolean (file, "LaunchPanel", "signal-events", pins->signal_events);
   const gchar **order = g_new (const gchar *, pins->items->len + 1);
   for (guint i = 0; i < pins->items->len; i++)
     {
@@ -584,6 +791,15 @@ save_pins (Pins *pins)
       g_key_file_set_boolean (file, pin->id, "terminal", pin->terminal);
       if (pin->terminal && pin->keep_open)
         g_key_file_set_boolean (file, pin->id, "keep-open", TRUE);
+      if (pin->prevent_close)
+        g_key_file_set_boolean (file, pin->id, "prevent-close", TRUE);
+      if (pin->launchpanel_only)
+        g_key_file_set_boolean (file, pin->id, "launchpanel-only", TRUE);
+      if (pin->workspaces && pin->workspaces->len)
+        {
+          g_autofree gchar *csv = workspace_csv (pin);
+          g_key_file_set_string (file, pin->id, "workspaces", csv);
+        }
       g_key_file_set_boolean (file, pin->id, "autostart", pin->autostart);
       if (pin->restore_geometry)
         {
@@ -599,9 +815,36 @@ save_pins (Pins *pins)
 }
 
 static void
+layout_pins (Pins *pins)
+{
+  gboolean horizontal = gtk_orientable_get_orientation (GTK_ORIENTABLE (pins->box)) == GTK_ORIENTATION_HORIZONTAL;
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      gtk_orientable_set_orientation (GTK_ORIENTABLE (pin->divider),
+                                      horizontal ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
+      gtk_widget_set_margin_start (pin->divider, horizontal ? 2 : 4);
+      gtk_widget_set_margin_end (pin->divider, horizontal ? 2 : 4);
+      gtk_widget_set_margin_top (pin->divider, horizontal ? 4 : 2);
+      gtk_widget_set_margin_bottom (pin->divider, horizontal ? 4 : 2);
+      gtk_box_reorder_child (GTK_BOX (pins->box), pin->divider, 2 * i + 1);
+      gtk_box_reorder_child (GTK_BOX (pins->box), pin->button, 2 * i + 2);
+    }
+  refresh_pin_visibility (pins);
+}
+
+static void
+pin_orientation_changed (GObject *box, GParamSpec *property, Pins *pins)
+{
+  layout_pins (pins);
+}
+
+static void
 pin_free (gpointer data)
 {
   Pin *pin = data;
+  if (pin->pulse_timeout)
+    g_source_remove (pin->pulse_timeout);
   g_free (pin->id);
   g_free (pin->title);
   g_free (pin->target);
@@ -610,6 +853,7 @@ pin_free (gpointer data)
   g_free (pin->wrapper);
   g_free (pin->title_pattern);
   g_clear_pointer (&pin->title_regex, g_regex_unref);
+  g_clear_pointer (&pin->workspaces, g_array_unref);
   g_clear_object (&pin->process);
   g_clear_object (&pin->application);
   g_free (pin);
@@ -630,7 +874,7 @@ drop_pin (GtkWidget *widget, GdkDragContext *context, gint x, gint y,
         {
           gpointer moved = g_ptr_array_steal_index (items, from);
           g_ptr_array_insert (items, to, moved);
-          gtk_box_reorder_child (GTK_BOX (target->pins->box), source, to + 1);
+          layout_pins (target->pins);
           save_pins (target->pins);
           changed = TRUE;
           break;
@@ -652,7 +896,10 @@ static void
 style_button (GtkWidget *button)
 {
   g_autoptr (GtkCssProvider) css = gtk_css_provider_new ();
-  gtk_css_provider_load_from_data (css, "button { min-height: 0; min-width: 0; padding: 0 4px; }", -1, NULL);
+  gtk_css_provider_load_from_data (css,
+      "button { min-height: 0; min-width: 0; padding: 0 4px; }"
+      "button.launchpanel-pulse { background-image: none; background-color: alpha(currentColor, 0.26); }",
+      -1, NULL);
   gtk_style_context_add_provider (gtk_widget_get_style_context (button), GTK_STYLE_PROVIDER (css),
                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
@@ -685,7 +932,8 @@ typedef struct
   Pins *pins;
   Pin *old;
   GtkWidget *title, *binary, *binary_tools, *binary_tip, *command, *cwd, *wrapper, *enable, *metrics;
-  GtkWidget *keep_open, *mode, *startup, *run_as, *pattern;
+  GtkWidget *keep_open, *mode, *startup, *run_as, *pattern, *prevent_close, *launchpanel_only;
+  GtkWidget *show_dividers, *collapse_on_mouseout, *signal_events, *workspaces;
   GtkLabel *capture_status;
   GtkSpinButton *x, *y, *width, *height;
   GArray *captured;
@@ -889,7 +1137,28 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   gtk_grid_set_row_spacing (GTK_GRID (grid), 8);
   gtk_grid_set_column_spacing (GTK_GRID (grid), 12);
   gtk_container_set_border_width (GTK_CONTAINER (grid), 12);
-  gtk_container_add (GTK_CONTAINER (gtk_dialog_get_content_area (GTK_DIALOG (dialog))), grid);
+  GtkWidget *content = gtk_dialog_get_content_area (GTK_DIALOG (dialog));
+  GtkWidget *global_options = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
+  GtkWidget *global_label = gtk_label_new (_("Global:"));
+  GtkWidget *show_dividers = gtk_check_button_new_with_mnemonic (_("Show vertical _dividers"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (show_dividers), pins->show_dividers);
+  GtkWidget *collapse_on_mouseout = gtk_check_button_new_with_mnemonic (_("Collapse on _mouseout"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (collapse_on_mouseout), pins->collapse_on_mouseout);
+  gtk_widget_set_tooltip_text (collapse_on_mouseout, _("Show the titles of running pins only while the pointer is over them."));
+  GtkWidget *signal_events = gtk_check_button_new_with_mnemonic (_("_Signal events (blink)"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (signal_events), pins->signal_events);
+  gtk_widget_set_tooltip_text (signal_events, _("Briefly highlight a pin when its window requests attention."));
+  gtk_widget_set_margin_start (global_options, 12);
+  gtk_widget_set_margin_end (global_options, 12);
+  gtk_widget_set_margin_top (global_options, 8);
+  gtk_widget_set_margin_bottom (global_options, 8);
+  gtk_box_pack_start (GTK_BOX (global_options), global_label, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (global_options), show_dividers, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (global_options), collapse_on_mouseout, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (global_options), signal_events, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (content), global_options, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (content), gtk_separator_new (GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (content), grid, TRUE, TRUE, 0);
   gtk_window_set_default_size (GTK_WINDOW (dialog), 480, -1);
   gtk_window_set_position (GTK_WINDOW (dialog), GTK_WIN_POS_CENTER);
   gtk_dialog_set_default_response (GTK_DIALOG (dialog), GTK_RESPONSE_ACCEPT);
@@ -908,6 +1177,9 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   fields->pins = pins;
   fields->old = old;
   fields->mode = mode;
+  fields->show_dividers = show_dividers;
+  fields->collapse_on_mouseout = collapse_on_mouseout;
+  fields->signal_events = signal_events;
   fields->captured = g_array_new (FALSE, FALSE, sizeof (PinGeometry));
   pins->editor = dialog;
   g_object_set_data_full (G_OBJECT (dialog), "launchpanel-editor", fields, pin_dialog_free);
@@ -976,9 +1248,17 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (startup), old && old->autostart);
   fields->keep_open = gtk_check_button_new_with_mnemonic (_("_Keep terminal open after the command finishes"));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (fields->keep_open), old && old->keep_open);
+  fields->prevent_close = gtk_check_button_new_with_mnemonic (_("_Prevent closing (sometimes)"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (fields->prevent_close), old && old->prevent_close);
+  gtk_widget_set_tooltip_text (fields->prevent_close, _("Block closing matching windows from LaunchPanel and Window Buttons. The app and window manager can still close them."));
+  fields->launchpanel_only = gtk_check_button_new_with_mnemonic (_("Show only in _LaunchPanel"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (fields->launchpanel_only), old && old->launchpanel_only);
+  gtk_widget_set_tooltip_text (fields->launchpanel_only, _("Hide matching windows from the regular Window Buttons in this panel. The pin and Alt+Tab still work."));
   GtkWidget *options = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   gtk_box_pack_start (GTK_BOX (options), startup, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (options), fields->keep_open, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (options), fields->prevent_close, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (options), fields->launchpanel_only, FALSE, FALSE, 0);
   gtk_grid_attach (GTK_GRID (grid), options, 1, 8, 1, 1);
   GtkWidget *run_as = entry (GTK_GRID (grid), 9, _("Run _as"), old && old->run_as ? old->run_as : "");
   fields->run_as = run_as;
@@ -986,28 +1266,34 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   gtk_widget_set_tooltip_text (run_as, _("Enter a user name, such as root. The command needs an absolute path. Sudo handles authentication in a terminal."));
   g_signal_connect (run_as, "changed", G_CALLBACK (run_as_changed), startup);
   run_as_changed (GTK_EDITABLE (run_as), GTK_TOGGLE_BUTTON (startup));
+  g_autofree gchar *workspace_list = old ? workspace_csv (old) : NULL;
+  fields->workspaces = entry (GTK_GRID (grid), 12, _("Show in _workspaces"), workspace_list ? workspace_list : "");
+  atk_object_set_name (gtk_widget_get_accessible (fields->workspaces), _("Show in workspaces"));
+  gtk_entry_set_max_length (GTK_ENTRY (fields->workspaces), 512);
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->workspaces), _("All workspaces"));
+  gtk_widget_set_tooltip_text (fields->workspaces, _("Comma-separated workspace numbers starting at 1, e.g. 1,2,3. Leave empty to show everywhere."));
   GtkWidget *tip = gtk_label_new (_("Tip 1: You can keep using the panel while this dialog is open. Save to apply your changes."));
   gtk_label_set_xalign (GTK_LABEL (tip), 0);
   gtk_label_set_line_wrap (GTK_LABEL (tip), TRUE);
   gtk_label_set_max_width_chars (GTK_LABEL (tip), 58);
-  gtk_grid_attach (GTK_GRID (grid), tip, 0, 12, 3, 1);
+  gtk_grid_attach (GTK_GRID (grid), tip, 0, 13, 3, 1);
   GtkWidget *title_tip = gtk_label_new (_("Tip 2: Apps and terminals can be matched against title patterns. Apps can be quirky; terminal titles are usually more predictable."));
   gtk_label_set_xalign (GTK_LABEL (title_tip), 0);
   gtk_label_set_line_wrap (GTK_LABEL (title_tip), TRUE);
   gtk_label_set_max_width_chars (GTK_LABEL (title_tip), 58);
-  gtk_grid_attach (GTK_GRID (grid), title_tip, 0, 13, 3, 1);
+  gtk_grid_attach (GTK_GRID (grid), title_tip, 0, 14, 3, 1);
   fields->binary_tip = gtk_label_new (_("Tip 3: The binary file picker only accepts executable files (+x)."));
   gtk_label_set_xalign (GTK_LABEL (fields->binary_tip), 0);
   gtk_label_set_line_wrap (GTK_LABEL (fields->binary_tip), TRUE);
   gtk_label_set_max_width_chars (GTK_LABEL (fields->binary_tip), 58);
-  gtk_grid_attach (GTK_GRID (grid), fields->binary_tip, 0, 14, 3, 1);
+  gtk_grid_attach (GTK_GRID (grid), fields->binary_tip, 0, 15, 3, 1);
   if (!old)
     {
-      GtkWidget *add_tip = gtk_label_new (_("Tip 4: New LaunchPanel pins are added right beside the plus icon you clicked to open this dialog."));
+      GtkWidget *add_tip = gtk_label_new (_("Tip 4: New pins are added at the end of LaunchPanel. Drag them to change their order."));
       gtk_label_set_xalign (GTK_LABEL (add_tip), 0);
       gtk_label_set_line_wrap (GTK_LABEL (add_tip), TRUE);
       gtk_label_set_max_width_chars (GTK_LABEL (add_tip), 58);
-      gtk_grid_attach (GTK_GRID (grid), add_tip, 0, 15, 3, 1);
+      gtk_grid_attach (GTK_GRID (grid), add_tip, 0, 16, 3, 1);
     }
   gtk_widget_show_all (dialog);
   toggle_mode (GTK_COMBO_BOX (mode), fields);
@@ -1024,6 +1310,13 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
     }
   Pins *pins = fields->pins;
   Pin *old = fields->old;
+  g_autoptr (GArray) workspaces = parse_workspaces (gtk_entry_get_text (GTK_ENTRY (fields->workspaces)));
+  if (!workspaces)
+    {
+      show_widget_error (dialog, _("Invalid workspace list"),
+                         _("Use positive workspace numbers separated by commas, such as 1,2,3, or leave it empty."));
+      return;
+    }
   g_autofree gchar *label = g_strdup (gtk_entry_get_text (GTK_ENTRY (fields->title)));
   gboolean terminal = gtk_combo_box_get_active (GTK_COMBO_BOX (fields->mode)) == 1;
   g_autofree gchar *value = g_strdup (gtk_entry_get_text (GTK_ENTRY (terminal ? fields->command : fields->binary)));
@@ -1081,6 +1374,8 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
   Pin next = { .pins = pins, .id = id, .title = label, .target = value, .cwd = directory,
                .run_as = username, .wrapper = wrapper, .title_pattern = title_pattern, .terminal = terminal,
                .keep_open = terminal && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->keep_open)),
+               .prevent_close = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->prevent_close)),
+               .launchpanel_only = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->launchpanel_only)),
                .autostart = !username && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->startup)),
                .restore_geometry = !legacy_web && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->enable)),
                .x = gtk_spin_button_get_value_as_int (fields->x), .y = gtk_spin_button_get_value_as_int (fields->y),
@@ -1115,10 +1410,11 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
       geometry->pin->height = geometry->height;
       geometry->pin->restore_geometry = TRUE;
     }
-  guint position = 0;
+  guint position = pins->items->len;
   if (old && g_ptr_array_find (pins->items, old, &position))
     {
       gtk_widget_destroy (old->button);
+      gtk_widget_destroy (old->divider);
       g_ptr_array_remove_index (pins->items, position);
     }
   Pin *pin = g_new0 (Pin, 1);
@@ -1131,12 +1427,17 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
   pin->wrapper = g_steal_pointer (&wrapper);
   pin->title_pattern = g_steal_pointer (&title_pattern);
   pin->title_regex = g_steal_pointer (&title_regex);
+  pin->workspaces = g_steal_pointer (&workspaces);
   pin->process = g_steal_pointer (&running);
   g_ptr_array_insert (pins->items, position, pin);
   make_button (pin);
-  gtk_box_reorder_child (GTK_BOX (pins->box), pin->button, position + 1);
+  pins->show_dividers = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->show_dividers));
+  pins->collapse_on_mouseout = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->collapse_on_mouseout));
+  pins->signal_events = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->signal_events));
+  layout_pins (pins);
   save_pins (pins);
   refresh_pins (pins->box);
+  refresh_tasklist (pins);
   gtk_widget_destroy (dialog);
 }
 
@@ -1156,8 +1457,11 @@ remove_pin (Pin *pin)
       return;
     }
   gtk_widget_destroy (pin->button);
+  gtk_widget_destroy (pin->divider);
   g_ptr_array_remove (pins->items, pin);
+  layout_pins (pins);
   save_pins (pins);
+  refresh_tasklist (pins);
 }
 
 static void
@@ -1172,7 +1476,8 @@ pin_action (GtkDialog *menu, gint response, Pin *pin)
   else if (response == GTK_RESPONSE_CLOSE)
     {
       WnckWindow *window = pin_window (pin);
-      if (window && (wnck_window_get_actions (window) & WNCK_WINDOW_ACTION_CLOSE))
+      if (window && !tasklist_pins_prevents_close (pin->pins->box, window)
+          && (wnck_window_get_actions (window) & WNCK_WINDOW_ACTION_CLOSE))
         wnck_window_close (window, time);
     }
 }
@@ -1191,8 +1496,12 @@ pin_menu (GtkWidget *button, GdkEventButton *event, Pin *pin)
           _("_Remove from LaunchPanel"), GTK_RESPONSE_REJECT,
           _("_Edit LaunchPanel pin…"), GTK_RESPONSE_ACCEPT, NULL);
       WnckWindow *window = pin_window (pin);
+      gboolean protected = pin->prevent_close || (window && tasklist_pins_prevents_close (pin->pins->box, window));
       gtk_dialog_set_response_sensitive (GTK_DIALOG (menu), GTK_RESPONSE_CLOSE,
-                                         window && (wnck_window_get_actions (window) & WNCK_WINDOW_ACTION_CLOSE));
+                                         !protected && window && (wnck_window_get_actions (window) & WNCK_WINDOW_ACTION_CLOSE));
+      if (protected)
+        gtk_widget_set_tooltip_text (gtk_dialog_get_widget_for_response (GTK_DIALOG (menu), GTK_RESPONSE_CLOSE),
+                                     _("Turn off Prevent closing (sometimes) in the pin editor to close this window from the panel."));
       gtk_window_set_position (GTK_WINDOW (menu), GTK_WIN_POS_MOUSE);
       gtk_dialog_set_default_response (GTK_DIALOG (menu), GTK_RESPONSE_ACCEPT);
       g_signal_connect (menu, "response", G_CALLBACK (pin_action), pin);
@@ -1217,18 +1526,38 @@ make_button (Pin *pin)
   GIcon *icon = app ? g_app_info_get_icon (app) : NULL;
   GtkWidget *image = icon ? gtk_image_new_from_gicon (icon, GTK_ICON_SIZE_BUTTON) :
       gtk_image_new_from_icon_name (pin->terminal ? "utilities-terminal" : "application-x-executable", GTK_ICON_SIZE_BUTTON);
-  GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+  GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   pin->button = gtk_button_new ();
+  gtk_widget_set_no_show_all (pin->button, TRUE);
   pin->label = gtk_label_new (pin->title);
-  gtk_widget_set_no_show_all (pin->label, TRUE);
+  gtk_widget_set_margin_start (pin->label, 4);
+  pin->title_revealer = gtk_revealer_new ();
+  gtk_revealer_set_transition_type (GTK_REVEALER (pin->title_revealer),
+                                    gtk_widget_get_direction (pin->button) == GTK_TEXT_DIR_RTL
+                                    ? GTK_REVEALER_TRANSITION_TYPE_SLIDE_LEFT
+                                    : GTK_REVEALER_TRANSITION_TYPE_SLIDE_RIGHT);
+  gtk_container_add (GTK_CONTAINER (pin->title_revealer), pin->label);
   style_button (pin->button);
-  gtk_widget_set_tooltip_text (pin->button, pin->title);
+  if (pin->launchpanel_only)
+    {
+      PangoAttrList *attrs = pango_attr_list_new ();
+      pango_attr_list_insert (attrs, pango_attr_weight_new (PANGO_WEIGHT_BOLD));
+      gtk_label_set_attributes (GTK_LABEL (pin->label), attrs);
+      pango_attr_list_unref (attrs);
+      g_autofree gchar *tooltip = g_strdup_printf ("%s — %s", pin->title, _("Only in LaunchPanel"));
+      gtk_widget_set_tooltip_text (pin->button, tooltip);
+    }
+  else
+    gtk_widget_set_tooltip_text (pin->button, pin->title);
   atk_object_set_name (gtk_widget_get_accessible (pin->button), pin->title);
   gtk_label_set_ellipsize (GTK_LABEL (pin->label), PANGO_ELLIPSIZE_END);
   gtk_label_set_max_width_chars (GTK_LABEL (pin->label), 16);
   gtk_container_add (GTK_CONTAINER (pin->button), row);
   gtk_box_pack_start (GTK_BOX (row), image, FALSE, FALSE, 0);
-  gtk_box_pack_start (GTK_BOX (row), pin->label, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (row), pin->title_revealer, FALSE, FALSE, 0);
+  pin->divider = gtk_separator_new (GTK_ORIENTATION_VERTICAL);
+  gtk_widget_set_no_show_all (pin->divider, TRUE);
+  gtk_box_pack_start (GTK_BOX (pin->pins->box), pin->divider, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (pin->pins->box), pin->button, FALSE, FALSE, 0);
   gtk_drag_source_set (pin->button, GDK_BUTTON1_MASK, pin_drag, G_N_ELEMENTS (pin_drag), GDK_ACTION_MOVE);
   gtk_drag_dest_set (pin->button, GTK_DEST_DEFAULT_ALL, pin_drag, G_N_ELEMENTS (pin_drag), GDK_ACTION_MOVE);
@@ -1237,7 +1566,8 @@ make_button (Pin *pin)
   g_signal_connect (pin->button, "clicked", G_CALLBACK (launch_pin), pin);
   g_signal_connect (pin->button, "button-press-event", G_CALLBACK (pin_menu), pin);
   g_signal_connect (pin->button, "button-release-event", G_CALLBACK (pin_menu), pin);
-  gtk_widget_show_all (pin->button);
+  g_signal_connect (pin->button, "state-flags-changed", G_CALLBACK (pin_state_flags_changed), pin);
+  gtk_widget_show_all (row);
 }
 
 static void add_application (GtkButton *item, Pins *pins) { edit_pin (pins, NULL, NULL); }
@@ -1340,22 +1670,25 @@ static void
 pins_free (gpointer data)
 {
   Pins *pins = data;
+  g_weak_ref_clear (&pins->tasklist);
   g_ptr_array_unref (pins->items);
   g_free (pins->path);
   g_free (pins);
 }
 
 GtkWidget *
-tasklist_pins_new (XfcePanelPlugin *plugin)
+tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist)
 {
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   g_autofree gchar *location = xfce_panel_plugin_save_location (plugin, TRUE);
   if (!location)
     return box;
   Pins *pins = g_new0 (Pins, 1);
+  g_weak_ref_init (&pins->tasklist, G_OBJECT (tasklist));
   pins->box = box;
   pins->items = g_ptr_array_new_with_free_func (pin_free);
   pins->path = g_strconcat (location, ".pins", NULL);
+  pins->show_dividers = TRUE;
   g_object_set_data_full (G_OBJECT (box), "tasklist-pins", pins, pins_free);
   g_object_bind_property (G_OBJECT (plugin), "orientation", G_OBJECT (box), "orientation", G_BINDING_SYNC_CREATE);
 
@@ -1370,6 +1703,11 @@ tasklist_pins_new (XfcePanelPlugin *plugin)
   g_autoptr (GKeyFile) file = g_key_file_new ();
   if (g_key_file_load_from_file (file, pins->path, G_KEY_FILE_NONE, NULL))
     {
+      if (g_key_file_has_key (file, "LaunchPanel", "show-dividers", NULL))
+        pins->show_dividers = g_key_file_get_boolean (file, "LaunchPanel", "show-dividers", NULL);
+      if (g_key_file_has_key (file, "LaunchPanel", "collapse-on-mouseout", NULL))
+        pins->collapse_on_mouseout = g_key_file_get_boolean (file, "LaunchPanel", "collapse-on-mouseout", NULL);
+      pins->signal_events = g_key_file_get_boolean (file, "LaunchPanel", "signal-events", NULL);
       g_auto (GStrv) order = g_key_file_get_string_list (file, "Pins", "order", NULL, NULL);
       for (guint i = 0; order && order[i]; i++)
         {
@@ -1383,6 +1721,10 @@ tasklist_pins_new (XfcePanelPlugin *plugin)
           pin->cwd = g_key_file_get_string (file, order[i], "cwd", NULL);
           pin->terminal = g_key_file_get_boolean (file, order[i], "terminal", NULL);
           pin->keep_open = pin->terminal && g_key_file_get_boolean (file, order[i], "keep-open", NULL);
+          pin->prevent_close = g_key_file_get_boolean (file, order[i], "prevent-close", NULL);
+          pin->launchpanel_only = g_key_file_get_boolean (file, order[i], "launchpanel-only", NULL);
+          g_autofree gchar *csv = g_key_file_get_string (file, order[i], "workspaces", NULL);
+          pin->workspaces = parse_workspaces (csv);
           pin->run_as = g_key_file_get_string (file, order[i], "run-as", NULL);
           if (pin->run_as && !*pin->run_as)
             g_clear_pointer (&pin->run_as, g_free);
@@ -1415,6 +1757,8 @@ tasklist_pins_new (XfcePanelPlugin *plugin)
         }
     }
 
+  layout_pins (pins);
+  g_signal_connect (box, "notify::orientation", G_CALLBACK (pin_orientation_changed), pins);
   g_signal_connect (box, "realize", G_CALLBACK (watch_windows), pins);
   return box;
 }

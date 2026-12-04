@@ -76,6 +76,7 @@ void  xfce_tasklist_set_nrows               (XfceTasklist   *tasklist,
                                              gint            nrows);
 
 void  xfce_tasklist_update_monitor_geometry (XfceTasklist   *tasklist);
+void  xfce_tasklist_refresh_visibility      (XfceTasklist   *tasklist);
 
 G_END_DECLS
 

@@ -8,17 +8,24 @@ import sys
 import time
 
 import pyatspi
-from gi.repository import GLib
+import gi
+
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib
 
 
 PANEL_CLICK_TIP = "Tip 1: You can keep using the panel while this dialog is open. Save to apply your changes."
 TITLE_PATTERN_TIP = "Tip 2: Apps and terminals can be matched against title patterns. Apps can be quirky; terminal titles are usually more predictable."
 BINARY_TIP = "Tip 3: The binary file picker only accepts executable files (+x)."
-ADD_PIN_TIP = "Tip 4: New LaunchPanel pins are added right beside the plus icon you clicked to open this dialog."
+ADD_PIN_TIP = "Tip 4: New pins are added at the end of LaunchPanel. Drag them to change their order."
 ADD_BUTTON = "Add to LaunchPanel"
 ADD_DIALOG = "LaunchPanel: Add app or terminal"
 EDIT_BUTTON = "Edit LaunchPanel pin…"
 EDIT_DIALOG = "LaunchPanel: Edit pin"
+SHOW_DIVIDERS = "Show vertical dividers"
+SHOW_WORKSPACES = "Show in workspaces"
+COLLAPSE_ON_MOUSEOUT = "Collapse on mouseout"
+SIGNAL_EVENTS = "Signal events (blink)"
 
 
 def nodes(root):
@@ -60,14 +67,33 @@ def click(name, role=None):
     click_node(find(name, role))
 
 
+def visible(name, role):
+    return any(node.name == name and node.getRoleName() == role
+               and node.getState().contains(pyatspi.STATE_SHOWING)
+               for node in nodes(pyatspi.Registry.getDesktop(0)))
+
+
+def assert_visibility(name, role, expected):
+    deadline = time.monotonic() + 4
+    while visible(name, role) != expected:
+        assert time.monotonic() < deadline, (name, role, expected)
+        time.sleep(.1)
+
+
 def fill(node, value):
     assert node.queryEditableText().setTextContents(value), node.name
 
 
 def fields_in(dialog):
     fields = [node for node in nodes(dialog) if node.getRoleName() in {"text", "entry"}
+              and node.name != SHOW_WORKSPACES
               and node.getState().contains(pyatspi.STATE_SHOWING)]
     return sorted(fields, key=lambda node: node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).y)
+
+
+def workspaces_field(dialog):
+    return next(node for node in nodes(dialog) if node.name == SHOW_WORKSPACES
+                and node.getRoleName() in {"text", "entry"})
 
 
 def assert_centered(dialog):
@@ -100,6 +126,54 @@ def assert_pin_positions(*titles):
     positions = [find(title, "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS).x
                  for title in (ADD_BUTTON, *titles)]
     assert positions == sorted(set(positions)), positions
+
+
+def pin_gap(left, right):
+    a = find(left, "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    b = find(right, "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    return b.x - (a.x + a.width)
+
+
+def assert_pin_gap(left, right, divided):
+    deadline = time.monotonic() + 4
+    while True:
+        gap = pin_gap(left, right)
+        matches = gap >= 4 if divided else gap == 0
+        if matches:
+            return
+        assert time.monotonic() < deadline, (left, right, gap, divided)
+        time.sleep(.1)
+
+
+def assert_pin_width(button, collapsed_width, expanded):
+    deadline = time.monotonic() + 4
+    while True:
+        width = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).width
+        matches = width > collapsed_width + 10 if expanded else width == collapsed_width
+        if matches:
+            return
+        assert time.monotonic() < deadline, (button.name, collapsed_width, width, expanded)
+        time.sleep(.1)
+
+
+def pin_background(button):
+    bounds = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+    sample = Gdk.pixbuf_get_from_window(Gdk.get_default_root_window(), bounds.x + 2,
+                                        bounds.y + bounds.height // 2, 2, 4)
+    return bytes(sample.get_pixels())
+
+
+def assert_pin_pulse(button, action):
+    before = pin_background(button)
+    action()
+    deadline = time.monotonic() + 1
+    while pin_background(button) == before:
+        assert time.monotonic() < deadline, f"{button.name} did not light up"
+        time.sleep(.02)
+    deadline = time.monotonic() + 2
+    while pin_background(button) != before:
+        assert time.monotonic() < deadline, f"{button.name} did not stop pulsing"
+        time.sleep(.04)
 
 
 def persisted_geometry(title):
@@ -155,9 +229,22 @@ def window_geometry():
 
 if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     find("Panel smoke terminal", "push button")
-    assert persisted_titles() == ["Panel smoke terminal", "true"]
-    assert_pin_positions("Panel smoke terminal", "true")
+    assert persisted_titles() == ["true", "Panel smoke terminal"]
+    assert_pin_positions("true", "Panel smoke terminal")
     print("Pins and drag order survived the panel restart.")
+    assert not config_file().getboolean("LaunchPanel", "show-dividers")
+    assert not config_file().getboolean("LaunchPanel", "collapse-on-mouseout")
+    assert not config_file().getboolean("LaunchPanel", "signal-events")
+    assert_pin_gap("true", "Panel smoke terminal", False)
+    open_pin_editor("true")
+    assert not find(SHOW_DIVIDERS, "check box").getState().contains(pyatspi.STATE_CHECKED)
+    click(SHOW_DIVIDERS, "check box")
+    click(SIGNAL_EVENTS, "check box")
+    click("Save", "push button")
+    assert_pin_gap("true", "Panel smoke terminal", True)
+    assert config_file().getboolean("LaunchPanel", "show-dividers")
+    assert config_file().getboolean("LaunchPanel", "signal-events")
+    print("The global divider setting survived restart and could be re-enabled from another pin.")
     add_terminal_pin("Second capture terminal", "sleep 30", "^second capture terminal$")
     click("Panel smoke terminal", "push button")
     find("Panel smoke terminal", "frame")
@@ -186,6 +273,12 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     for pin_name, window_title in (("Left app pin", "Left browser test"), ("Right app pin", "Right browser test")):
         click(pin_name, "push button")
         find(window_title, "frame")
+    left_id = subprocess.check_output(["xdotool", "search", "--name", "^Left browser test$"], text=True).splitlines()[0]
+    subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+    assert_pin_pulse(find("Left app pin", "push button"),
+                     lambda: subprocess.run(["xdotool", "set_window", "--urgency", "1", left_id], check=True))
+    subprocess.run(["xdotool", "set_window", "--urgency", "0", left_id], check=True)
+    print("A window attention request pulsed its pin when Signal events was enabled.")
     click("Left app pin", "push button")
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
@@ -197,6 +290,82 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     wins = subprocess.check_output(["wmctrl", "-l"], text=True).splitlines()
     assert sum(line.endswith(" Left browser test") for line in wins) == 1, wins
     print("Wrappers launched two windows of the same app; the title pattern selected the right one without a duplicate.")
+    subprocess.run(["wmctrl", "-n", "3"], check=True)
+    subprocess.run(["xfconf-query", "-c", "xfce4-panel", "-p", "/plugins/plugin-1/include-all-workspaces",
+                    "-n", "-t", "bool", "-s", "true"], check=True)
+    open_pin_editor("Left app pin")
+    workspace_entry = workspaces_field(find(EDIT_DIALOG, "dialog"))
+    fill(workspace_entry, "1,0")
+    click("Save", "push button")
+    find("Invalid workspace list", "label")
+    click("Close", "push button")
+    fill(workspace_entry, "1, 3, 1")
+    click("Show only in LaunchPanel", "check box")
+    click("Save", "push button")
+    config = config_file()
+    left_pin = next(pin for pin in config["Pins"]["order"].split(";")
+                    if pin and config[pin]["title"] == "Left app pin")
+    assert config[left_pin]["workspaces"] == "1,3"
+    assert_visibility("Left app pin", "push button", True)
+    assert find("Left app pin", "push button").description == "Only in LaunchPanel"
+    assert_visibility("Left browser test", "toggle button", False)
+    assert_visibility("Right browser test", "toggle button", True)
+    subprocess.run(["wmctrl", "-s", "1"], check=True)  # EWMH is zero-based; this is workspace 2.
+    assert_visibility("Left app pin", "push button", False)
+    assert_visibility("Left browser test", "toggle button", True)
+    assert_visibility("Right app pin", "push button", True)
+    subprocess.run(["wmctrl", "-s", "2"], check=True)
+    assert_visibility("Left app pin", "push button", True)
+    assert_visibility("Left browser test", "toggle button", False)
+    subprocess.run(["wmctrl", "-s", "0"], check=True)
+    print("Workspace CSV rejected invalid input, filtered the pin, and kept its window reachable from Window Buttons.")
+    left_id = subprocess.check_output(["xdotool", "search", "--name", "^Left browser test$"], text=True).splitlines()[0]
+    subprocess.run(["xdotool", "windowminimize", left_id], check=True)
+    deadline = time.monotonic() + 4
+    while find("Left app pin", "push button").description != "Minimized; only in LaunchPanel":
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    assert_visibility("Left browser test", "toggle button", False)
+    click("Left app pin", "push button")
+    deadline = time.monotonic() + 4
+    while subprocess.check_output(["xdotool", "getactivewindow"], text=True).strip() != left_id:
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    open_pin_editor("Left app pin")
+    assert find("Show only in LaunchPanel", "check box").getState().contains(pyatspi.STATE_CHECKED)
+    workspace_entry = workspaces_field(find(EDIT_DIALOG, "dialog"))
+    assert workspace_entry.queryText().getText(0, -1) == "1,3"
+    fill(workspace_entry, "")
+    click("Show only in LaunchPanel", "check box")
+    click("Save", "push button")
+    assert_visibility("Left browser test", "toggle button", True)
+    assert "workspaces" not in config_file()[left_pin]
+    assert not find("Left app pin", "push button").description
+    print("LaunchPanel-only hid just the matching task button; the minimized window restored from its pin.")
+    open_pin_editor("Left app pin")
+    click("Prevent closing (sometimes)", "check box")
+    click("Save", "push button")
+    config = config_file()
+    left_id = next(pin for pin in config["Pins"]["order"].split(";")
+                   if pin and config[pin]["title"] == "Left app pin")
+    assert config[left_id].getboolean("prevent-close")
+    click_node(find("Left app pin", "push button"), "3")
+    menu = find("Left app pin", "dialog")
+    assert not next(node for node in nodes(menu) if node.name == "Close").getState().contains(pyatspi.STATE_SENSITIVE)
+    click_node(next(node for node in nodes(menu) if node.name == "Cancel"))
+    subprocess.run(["xfconf-query", "-c", "xfce4-panel", "-p", "/plugins/plugin-1/middle-click",
+                    "-n", "-t", "uint", "-s", "1"], check=True)
+    click_node(find("Left browser test", "toggle button"), "2")
+    time.sleep(.2)
+    find("Left browser test", "frame")
+    click_node(find("Left browser test", "toggle button"), "3")
+    subprocess.run(["xdotool", "key", "--delay", "150", "End", "Return", "Escape", "Escape"], check=True)
+    find("Left browser test", "frame")
+    open_pin_editor("Left app pin")
+    assert find("Prevent closing (sometimes)", "check box").getState().contains(pyatspi.STATE_CHECKED)
+    click("Prevent closing (sometimes)", "check box")
+    click("Save", "push button")
+    print("Prevent closing disabled the pin action and blocked the XFCE task button's close actions.")
     click_node(find("Left app pin", "push button"), "3")
     menu = find("Left app pin", "dialog")
     click_node(next(node for node in nodes(menu) if node.name == "Close"))
@@ -267,6 +436,11 @@ assert_centered(dialog)
 find(PANEL_CLICK_TIP, "label")
 find(BINARY_TIP, "label")
 find(ADD_PIN_TIP, "label")
+find("Global:", "label")
+assert find(SHOW_DIVIDERS, "check box").getState().contains(pyatspi.STATE_CHECKED)
+assert not find(COLLAPSE_ON_MOUSEOUT, "check box").getState().contains(pyatspi.STATE_CHECKED)
+assert not find(SIGNAL_EVENTS, "check box").getState().contains(pyatspi.STATE_CHECKED)
+click(COLLAPSE_ON_MOUSEOUT, "check box")
 keep_open = find("Keep terminal open after the command finishes", "check box")
 assert keep_open.getState().contains(pyatspi.STATE_SHOWING)
 assert not keep_open.getState().contains(pyatspi.STATE_SENSITIVE)
@@ -296,6 +470,28 @@ else:
     subprocess.run(["xprop", "-name", "Panel smoke terminal", "WM_CLASS", "WM_WINDOW_ROLE", "_NET_WM_PID"], check=False)
     print(f"Pin width: collapsed={closed_width}; current={button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).width}", flush=True)
     raise RuntimeError("The terminal opened, but its pin did not expand.")
+
+assert config_file().getboolean("LaunchPanel", "collapse-on-mouseout")
+subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+assert_pin_width(button, closed_width, False)
+bounds = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+subprocess.run(["xdotool", "mousemove", str(bounds.x + bounds.width // 2),
+                str(bounds.y + bounds.height // 2)], check=True)
+assert_pin_width(button, closed_width, True)
+subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+assert_pin_width(button, closed_width, False)
+assert_pin_pulse(button, lambda: subprocess.run(["wmctrl", "-c", "Panel smoke terminal"], check=True))
+assert_pin_width(button, closed_width, False)
+print("A window close pulsed its collapsed pin without changing its width.")
+click_node(button)
+find("Panel smoke terminal", "frame")
+open_pin_editor("Panel smoke terminal")
+click(COLLAPSE_ON_MOUSEOUT, "check box")
+click("Save", "push button")
+button = find("Panel smoke terminal", "push button")
+subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+assert_pin_width(button, closed_width, True)
+print("Hover expanded the running pin, mouseout collapsed it, and opt-out kept the title visible.")
 
 subprocess.run(["wmctrl", "-r", "Panel smoke terminal", "-e", "0,140,110,640,420"], check=True)
 time.sleep(.4)
@@ -380,20 +576,32 @@ click("Save", "push button")
 assert any(config_file()[pin].get("target") == "/usr/bin/true"
            for pin in config_file()["Pins"]["order"].split(";") if pin)
 print("The file chooser saved the executable path and the blank title became 'true'.")
-source = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-target = find("true", "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-assert persisted_titles() == ["true", "Panel smoke terminal"]
-assert_pin_positions("true", "Panel smoke terminal")
+source = find("true", "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+target = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+assert persisted_titles() == ["Panel smoke terminal", "true"]
+assert_pin_positions("Panel smoke terminal", "true")
+assert_pin_gap("Panel smoke terminal", "true", True)
+print("The new pin went at the far right.")
 subprocess.run(["xdotool", "mousemove", str(source.x + source.width // 2), str(source.y + source.height // 2),
                 "mousedown", "1", "sleep", ".1", "mousemove", str(source.x - 12), str(source.y + source.height // 2),
                 "sleep", ".2", "mousemove", str(target.x + target.width // 2), str(target.y + target.height // 2),
                 "sleep", ".3", "mouseup", "1"], check=True)
 deadline = time.monotonic() + 3
 while time.monotonic() < deadline:
-    if persisted_titles() == ["Panel smoke terminal", "true"]:
-        assert_pin_positions("Panel smoke terminal", "true")
+    if persisted_titles() == ["true", "Panel smoke terminal"]:
+        assert_pin_positions("true", "Panel smoke terminal")
         print("Drag reordered both pins to the right of the fixed plus and saved their positions.")
         break
     time.sleep(.1)
 else:
     raise RuntimeError("Drag did not change the saved order.")
+assert_pin_gap("true", "Panel smoke terminal", True)
+open_pin_editor("true")
+click(SHOW_DIVIDERS, "check box")
+click("Cancel", "push button")
+assert_pin_gap("true", "Panel smoke terminal", True)
+open_pin_editor("true")
+click(SHOW_DIVIDERS, "check box")
+click("Save", "push button")
+assert_pin_gap("true", "Panel smoke terminal", False)
+assert not config_file().getboolean("LaunchPanel", "show-dividers")
