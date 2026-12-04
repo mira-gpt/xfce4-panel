@@ -26,8 +26,12 @@ Starting a new app from a pin or switching workspaces also previews the
 titles briefly; it does not open them periodically.
 It is off by default, so running titles remain visible unless you opt in.
 An already collapsed pin briefly lights up when its window closes.
-**Global → Signal events (blink)** also highlights visible pins whose windows
-request attention. That option is off by default.
+**Global → Signal events (blink)** also highlights visible pins when their
+windows request attention or change title. That option is off by default.
+For apps such as Telegram that put a count in their window title, set a pin's
+**Unread count pattern** to `\(([0-9]+)\)`. The first capture group supplies
+the number. Positive counts stay visible beside the icon even when other
+text is collapsed. A blank pattern, a missing match, or zero shows no count.
 
 Pins, their order, and the Global options are stored in the standard Xfce
 panel file `~/.config/xfce4/panel/tasklist-<id>.rc`, which Xfce Panel Profiles

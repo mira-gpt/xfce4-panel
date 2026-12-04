@@ -33,8 +33,8 @@ typedef struct
 {
   Pins *pins;
   gchar *id, *title, *target, *cwd, *run_as;
-  gchar *wrapper, *title_pattern;
-  GRegex *title_regex;
+  gchar *wrapper, *title_pattern, *count_pattern;
+  GRegex *title_regex, *count_regex;
   GArray *workspaces;
   gboolean terminal, keep_open, autostart, link_opened, prevent_close, launchpanel_only;
   gboolean restore_geometry, title_available;
@@ -46,7 +46,7 @@ typedef struct
   guint pulse_timeout;
   GSubprocess *process;
   GDesktopAppInfo *application;
-  GtkWidget *button, *label, *title_revealer, *divider;
+  GtkWidget *button, *label, *title_revealer, *count_label, *divider;
 } Pin;
 
 static const GtkTargetEntry pin_drag[] = {{ "application/x-xfce-tasklist-pin", GTK_TARGET_SAME_APP, 0 }};
@@ -571,6 +571,34 @@ restore_pin_geometry (Pin *pin, WnckWindow *window)
 }
 
 static void
+update_pin_status (Pin *pin, WnckWindow *window, gboolean minimized)
+{
+  const gchar *title = window && pin->count_regex ? wnck_window_get_name (window) : NULL;
+  const gchar *status = pin->launchpanel_only
+      ? (minimized ? _("Minimized; only in LaunchPanel") : _("Only in LaunchPanel"))
+      : (minimized ? _("Minimized") : "");
+  g_autofree gchar *description = NULL;
+  g_autoptr (GMatchInfo) match = NULL;
+  guint64 count = 0;
+  if (title && g_regex_match (pin->count_regex, title, 0, &match))
+    {
+      g_autofree gchar *digits = g_match_info_fetch (match, 1);
+      if (digits && *digits && digits[strspn (digits, "0123456789")] == '\0')
+        g_ascii_string_to_unsigned (digits, 10, 0, G_MAXUINT64, &count, NULL);
+    }
+
+  if (count)
+    {
+      g_autofree gchar *text = count > 9999 ? g_strdup ("(9999+)")
+                                          : g_strdup_printf ("(%" G_GUINT64_FORMAT ")", count);
+      gtk_label_set_text (GTK_LABEL (pin->count_label), text);
+      description = g_strdup_printf (_("Unread: %s%s%s"), text, *status ? "; " : "", status);
+    }
+  gtk_widget_set_visible (pin->count_label, count > 0);
+  atk_object_set_description (gtk_widget_get_accessible (pin->button), description ? description : status);
+}
+
+static void
 refresh_pins (GtkWidget *box)
 {
   Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
@@ -582,11 +610,8 @@ refresh_pins (GtkWidget *box)
       pin->window_xid = window ? wnck_window_get_xid (window) : 0;
       pin->title_available = pin->link_opened || window != NULL;
       update_pin_title (pin);
+      update_pin_status (pin, window, minimized);
       gtk_widget_set_opacity (pin->button, minimized ? 0.55 : 1.0);
-      const gchar *status = pin->launchpanel_only
-          ? (minimized ? _("Minimized; only in LaunchPanel") : _("Only in LaunchPanel"))
-          : (minimized ? _("Minimized") : "");
-      atk_object_set_description (gtk_widget_get_accessible (pin->button), status);
       if (window && pin->launching_until > g_get_monotonic_time ())
         restore_pin_geometry (pin, window);
     }
@@ -608,6 +633,15 @@ clear_pin_pulse (gpointer data)
 }
 
 static void
+pulse_pin (Pin *pin)
+{
+  if (pin->pulse_timeout)
+    g_source_remove (pin->pulse_timeout);
+  gtk_style_context_add_class (gtk_widget_get_style_context (pin->button), "launchpanel-pulse");
+  pin->pulse_timeout = g_timeout_add (220, clear_pin_pulse, pin);
+}
+
+static void
 pulse_window_pins (GtkWidget *box, WnckWindow *window, gboolean collapsed_only)
 {
   Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
@@ -621,10 +655,7 @@ pulse_window_pins (GtkWidget *box, WnckWindow *window, gboolean collapsed_only)
                                  || gtk_revealer_get_child_revealed (revealer)))
           || (pin->window_xid != xid && !find_pin_window (pin, window)))
         continue;
-      if (pin->pulse_timeout)
-        g_source_remove (pin->pulse_timeout);
-      gtk_style_context_add_class (gtk_widget_get_style_context (pin->button), "launchpanel-pulse");
-      pin->pulse_timeout = g_timeout_add (220, clear_pin_pulse, pin);
+      pulse_pin (pin);
     }
 }
 
@@ -677,12 +708,25 @@ static void
 window_name_changed (WnckWindow *window, GtkWidget *box)
 {
   Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  gboolean refreshed = FALSE;
   for (guint i = 0; i < pins->items->len; i++)
     if (((Pin *) g_ptr_array_index (pins->items, i))->title_regex)
       {
         refresh_pins (box);
+        refreshed = TRUE;
         break;
       }
+  gulong xid = wnck_window_get_xid (window);
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      if (pin->window_xid != xid)
+        continue;
+      if (!refreshed && pin->count_regex)
+        update_pin_status (pin, window, wnck_window_is_minimized (window));
+      if (pins->signal_events && gtk_widget_get_mapped (pin->button))
+        pulse_pin (pin);
+    }
 }
 
 static void
@@ -947,6 +991,8 @@ save_pins (Pins *pins)
         g_key_file_set_string (file, pin->id, "launch-wrapper", pin->wrapper);
       if (pin->title_pattern)
         g_key_file_set_string (file, pin->id, "title-pattern", pin->title_pattern);
+      if (pin->count_pattern)
+        g_key_file_set_string (file, pin->id, "unread-count-pattern", pin->count_pattern);
       g_key_file_set_boolean (file, pin->id, "terminal", pin->terminal);
       if (pin->terminal && pin->keep_open)
         g_key_file_set_boolean (file, pin->id, "keep-open", TRUE);
@@ -1020,6 +1066,8 @@ pin_free (gpointer data)
   g_free (pin->wrapper);
   g_free (pin->title_pattern);
   g_clear_pointer (&pin->title_regex, g_regex_unref);
+  g_free (pin->count_pattern);
+  g_clear_pointer (&pin->count_regex, g_regex_unref);
   g_clear_pointer (&pin->workspaces, g_array_unref);
   g_clear_object (&pin->process);
   g_clear_object (&pin->application);
@@ -1100,7 +1148,7 @@ typedef struct
   Pin *old;
   GtkWidget *title, *binary, *binary_tools, *binary_tip, *command, *cwd, *wrapper, *enable, *metrics;
   GtkWidget *keep_open, *mode, *startup, *run_as, *pattern, *prevent_close, *launchpanel_only;
-  GtkWidget *show_dividers, *collapse_on_mouseout, *signal_events, *workspaces;
+  GtkWidget *show_dividers, *collapse_on_mouseout, *signal_events, *workspaces, *count_pattern;
   GtkLabel *capture_status;
   GtkSpinButton *x, *y, *width, *height;
   GArray *captured;
@@ -1379,6 +1427,10 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   fields->pattern = pattern;
   gtk_entry_set_placeholder_text (GTK_ENTRY (pattern), _("Optional case-insensitive regular expression"));
   gtk_widget_set_tooltip_text (pattern, _("Narrow window matching to titles matching this pattern. If an app has no known window class, use a unique pattern."));
+  fields->count_pattern = entry (GTK_GRID (grid), 12, _("Unread count patter_n"), old && old->count_pattern ? old->count_pattern : "");
+  atk_object_set_name (gtk_widget_get_accessible (fields->count_pattern), _("Unread count pattern"));
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->count_pattern), _("Optional, e.g. \\(([0-9]+)\\)"));
+  gtk_widget_set_tooltip_text (fields->count_pattern, _("Capture the number with the first group, e.g. \\(([0-9]+)\\). Leave blank to show no count."));
   g_signal_connect (mode, "changed", G_CALLBACK (toggle_mode), fields);
 
   fields->enable = gtk_check_button_new_with_mnemonic (_("Restore _window position and size"));
@@ -1434,7 +1486,7 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   g_signal_connect (run_as, "changed", G_CALLBACK (run_as_changed), startup);
   run_as_changed (GTK_EDITABLE (run_as), GTK_TOGGLE_BUTTON (startup));
   g_autofree gchar *workspace_list = old ? workspace_csv (old) : NULL;
-  fields->workspaces = entry (GTK_GRID (grid), 12, _("Show in _workspaces"), workspace_list ? workspace_list : "");
+  fields->workspaces = entry (GTK_GRID (grid), 13, _("Show in _workspaces"), workspace_list ? workspace_list : "");
   atk_object_set_name (gtk_widget_get_accessible (fields->workspaces), _("Show in workspaces"));
   gtk_entry_set_max_length (GTK_ENTRY (fields->workspaces), 512);
   gtk_entry_set_placeholder_text (GTK_ENTRY (fields->workspaces), _("e.g. 1,2,4 (empty = all workspaces)"));
@@ -1443,24 +1495,24 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   gtk_label_set_xalign (GTK_LABEL (tip), 0);
   gtk_label_set_line_wrap (GTK_LABEL (tip), TRUE);
   gtk_label_set_max_width_chars (GTK_LABEL (tip), 58);
-  gtk_grid_attach (GTK_GRID (grid), tip, 0, 13, 3, 1);
+  gtk_grid_attach (GTK_GRID (grid), tip, 0, 14, 3, 1);
   GtkWidget *title_tip = gtk_label_new (_("Tip 2: Apps and terminals can be matched against title patterns. Apps can be quirky; terminal titles are usually more predictable."));
   gtk_label_set_xalign (GTK_LABEL (title_tip), 0);
   gtk_label_set_line_wrap (GTK_LABEL (title_tip), TRUE);
   gtk_label_set_max_width_chars (GTK_LABEL (title_tip), 58);
-  gtk_grid_attach (GTK_GRID (grid), title_tip, 0, 14, 3, 1);
+  gtk_grid_attach (GTK_GRID (grid), title_tip, 0, 15, 3, 1);
   fields->binary_tip = gtk_label_new (_("Tip 3: The binary file picker only accepts executable files (+x)."));
   gtk_label_set_xalign (GTK_LABEL (fields->binary_tip), 0);
   gtk_label_set_line_wrap (GTK_LABEL (fields->binary_tip), TRUE);
   gtk_label_set_max_width_chars (GTK_LABEL (fields->binary_tip), 58);
-  gtk_grid_attach (GTK_GRID (grid), fields->binary_tip, 0, 15, 3, 1);
+  gtk_grid_attach (GTK_GRID (grid), fields->binary_tip, 0, 16, 3, 1);
   if (!old)
     {
       GtkWidget *add_tip = gtk_label_new (_("Tip 4: New pins are added at the end of LaunchPanel. Drag them to change their order."));
       gtk_label_set_xalign (GTK_LABEL (add_tip), 0);
       gtk_label_set_line_wrap (GTK_LABEL (add_tip), TRUE);
       gtk_label_set_max_width_chars (GTK_LABEL (add_tip), 58);
-      gtk_grid_attach (GTK_GRID (grid), add_tip, 0, 16, 3, 1);
+      gtk_grid_attach (GTK_GRID (grid), add_tip, 0, 17, 3, 1);
     }
   gtk_widget_show_all (dialog);
   toggle_mode (GTK_COMBO_BOX (mode), fields);
@@ -1497,6 +1549,9 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
   g_autofree gchar *title_pattern = g_strdup (gtk_entry_get_text (GTK_ENTRY (fields->pattern)));
   if (!*g_strstrip (title_pattern))
     g_clear_pointer (&title_pattern, g_free);
+  g_autofree gchar *count_pattern = g_strdup (gtk_entry_get_text (GTK_ENTRY (fields->count_pattern)));
+  if (!*g_strstrip (count_pattern))
+    g_clear_pointer (&count_pattern, g_free);
   g_strstrip (label);
   if (!terminal)
     g_strstrip (value);
@@ -1554,6 +1609,13 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
       show_widget_error (dialog, _("Invalid window title pattern"), error->message);
       return;
     }
+  g_autoptr (GRegex) count_regex = count_pattern ? g_regex_new (count_pattern, G_REGEX_OPTIMIZE, 0, &error) : NULL;
+  if (error || (count_regex && g_regex_get_capture_count (count_regex) < 1))
+    {
+      show_widget_error (dialog, _("Invalid unread count pattern"),
+                         error ? error->message : _("Use a capture group for the digits, for example \\(([0-9]+)\\)."));
+      return;
+    }
   if (username || wrapper)
     {
       g_auto (GStrv) command = pin_argv (&next, NULL, &error);
@@ -1594,6 +1656,8 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
   pin->wrapper = g_steal_pointer (&wrapper);
   pin->title_pattern = g_steal_pointer (&title_pattern);
   pin->title_regex = g_steal_pointer (&title_regex);
+  pin->count_pattern = g_steal_pointer (&count_pattern);
+  pin->count_regex = g_steal_pointer (&count_regex);
   pin->workspaces = g_steal_pointer (&workspaces);
   pin->process = g_steal_pointer (&running);
   g_ptr_array_insert (pins->items, position, pin);
@@ -1741,6 +1805,10 @@ make_button (Pin *pin)
   gtk_container_add (GTK_CONTAINER (pin->button), row);
   gtk_box_pack_start (GTK_BOX (row), image, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (row), pin->title_revealer, FALSE, FALSE, 0);
+  pin->count_label = gtk_label_new (NULL);
+  gtk_widget_set_margin_start (pin->count_label, 4);
+  gtk_widget_set_no_show_all (pin->count_label, TRUE);
+  gtk_box_pack_start (GTK_BOX (row), pin->count_label, FALSE, FALSE, 0);
   pin->divider = make_pin_divider (pin->pins);
   gtk_box_pack_start (GTK_BOX (pin->pins->box), pin->button, FALSE, FALSE, 0);
   gtk_drag_source_set (pin->button, GDK_BUTTON1_MASK, pin_drag, G_N_ELEMENTS (pin_drag), GDK_ACTION_MOVE);
@@ -1930,6 +1998,11 @@ tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist, GtkWidget *hove
             pin->title_regex = g_regex_new (pin->title_pattern, G_REGEX_CASELESS | G_REGEX_OPTIMIZE, 0, NULL);
           else
             g_clear_pointer (&pin->title_pattern, g_free);
+          pin->count_pattern = g_key_file_get_string (file, order[i], "unread-count-pattern", NULL);
+          if (pin->count_pattern && *pin->count_pattern)
+            pin->count_regex = g_regex_new (pin->count_pattern, G_REGEX_OPTIMIZE, 0, NULL);
+          else
+            g_clear_pointer (&pin->count_pattern, g_free);
           pin->autostart = !pin->run_as && g_key_file_get_boolean (file, order[i], "autostart", NULL);
           gsize count = 0;
           g_autofree gint *geometry = g_key_file_get_integer_list (file, order[i], "geometry", &count, NULL);

@@ -24,6 +24,7 @@ EDIT_BUTTON = "Edit LaunchPanel pin…"
 EDIT_DIALOG = "LaunchPanel: Edit pin"
 SHOW_DIVIDERS = "Show vertical dividers"
 SHOW_WORKSPACES = "Show in workspaces"
+UNREAD_COUNT_PATTERN = "Unread count pattern"
 COLLAPSE_ON_MOUSEOUT = "Collapse on mouseout"
 SIGNAL_EVENTS = "Signal events (blink)"
 
@@ -86,7 +87,7 @@ def fill(node, value):
 
 def fields_in(dialog):
     fields = [node for node in nodes(dialog) if node.getRoleName() in {"text", "entry"}
-              and node.name != SHOW_WORKSPACES
+              and node.name not in {SHOW_WORKSPACES, UNREAD_COUNT_PATTERN}
               and node.getState().contains(pyatspi.STATE_SHOWING)]
     return sorted(fields, key=lambda node: node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).y)
 
@@ -370,7 +371,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     assert persisted_geometry("Panel smoke terminal") and persisted_geometry("Second capture terminal")
     assert persisted_geometry("true") is None
     print("Capture all saved both open pins, skipped the closed pin, and honored Cancel.")
-    add_wrapper_pin("Left app pin", "Left browser test", "^left browser test$")
+    add_wrapper_pin("Left app pin", "Left browser test", r"^left browser test(?: \([0-9]+\))?$")
     add_wrapper_pin("Right app pin", "Right browser test", "^right browser test$")
     for pin_name, window_title in (("Left app pin", "Left browser test"), ("Right app pin", "Right browser test")):
         click(pin_name, "push button")
@@ -397,6 +398,21 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
                      lambda: subprocess.run(["xdotool", "set_window", "--urgency", "1", left_id], check=True))
     subprocess.run(["xdotool", "set_window", "--urgency", "0", left_id], check=True)
     print("A window attention request pulsed its pin when Signal events was enabled.")
+    open_pin_editor("Left app pin")
+    fill(find(UNREAD_COUNT_PATTERN, "text"), r"\(([0-9]+)\)")
+    click("Save", "push button")
+    subprocess.run(["xdotool", "mousemove", "400", "380"], check=True)
+    rename_left = lambda title: subprocess.run(["xdotool", "set_window", "--name", title, left_id], check=True)
+    left_pin = find("Left app pin", "push button")
+    base_width = left_pin.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).width
+    assert_pin_pulse(left_pin, lambda: rename_left("Left browser test (7)"))
+    assert_pin_width(left_pin, base_width, True)
+    assert "Unread: (7)" in left_pin.description, left_pin.description
+    rename_left("Left browser test (0)")
+    assert_pin_width(left_pin, base_width, False)
+    assert "Unread:" not in left_pin.description, left_pin.description
+    rename_left("Left browser test")
+    print("A title change pulsed the pin and its optional unread count disappeared at zero.")
     click("Left app pin", "push button")
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
