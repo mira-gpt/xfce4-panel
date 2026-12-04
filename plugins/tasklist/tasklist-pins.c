@@ -50,6 +50,8 @@ typedef struct
 } Pin;
 
 static const GtkTargetEntry pin_drag[] = {{ "application/x-xfce-tasklist-pin", GTK_TARGET_SAME_APP, 0 }};
+/* One context dialog across LaunchPanel instances in this panel process. */
+static GtkWidget *pin_context_dialog;
 
 static gboolean
 is_web (const gchar *text)
@@ -1656,6 +1658,9 @@ pin_menu (GtkWidget *button, GdkEventButton *event, Pin *pin)
     return FALSE;
   if (event->type == GDK_BUTTON_RELEASE)
     {
+      if (pin_context_dialog)
+        gtk_widget_destroy (pin_context_dialog);
+
       GtkWidget *toplevel = gtk_widget_get_toplevel (button);
       GtkWidget *menu = gtk_dialog_new_with_buttons (pin->title,
           GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL, GTK_DIALOG_DESTROY_WITH_PARENT,
@@ -1671,6 +1676,8 @@ pin_menu (GtkWidget *button, GdkEventButton *event, Pin *pin)
                                      _("Turn off Prevent closing (sometimes) in the pin editor to close this window from the panel."));
       gtk_window_set_position (GTK_WINDOW (menu), GTK_WIN_POS_MOUSE);
       gtk_dialog_set_default_response (GTK_DIALOG (menu), GTK_RESPONSE_ACCEPT);
+      pin_context_dialog = menu;
+      g_signal_connect (menu, "destroy", G_CALLBACK (gtk_widget_destroyed), &pin_context_dialog);
       g_signal_connect (menu, "response", G_CALLBACK (pin_action), pin);
       g_signal_connect_object (button, "destroy", G_CALLBACK (gtk_widget_destroy), menu, G_CONNECT_SWAPPED);
       gtk_widget_show_all (menu);

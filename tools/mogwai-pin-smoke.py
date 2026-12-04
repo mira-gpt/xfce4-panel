@@ -710,6 +710,15 @@ click("Save", "push button")
 assert any(config_file()[pin].get("target") == "/usr/bin/true"
            for pin in config_file()["Pins"]["order"].split(";") if pin)
 print("The file chooser saved the executable path and the blank title became 'true'.")
+for previous, current in ((None, "Panel smoke terminal"), ("Panel smoke terminal", "true"),
+                          ("true", "Panel smoke terminal")):
+    click_node(find(current, "push button"), "3")
+    assert_visibility(current, "dialog", True)
+    if previous:
+        assert_visibility(previous, "dialog", False)
+click("Cancel", "push button")
+assert_visibility("Panel smoke terminal", "dialog", False)
+print("Right-clicking another pin replaced its predecessor's context dialog.")
 source = find("true", "push button").queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
 target = button.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
 assert persisted_titles() == ["Panel smoke terminal", "true"]
