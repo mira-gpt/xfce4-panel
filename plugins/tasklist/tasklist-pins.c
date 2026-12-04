@@ -41,6 +41,8 @@ typedef struct
   gint x, y, width, height;
   gint64 launching_until;
   gulong window_xid;
+  gulong geometry_xid;
+  WnckWindowState geometry_maximized;
   guint pulse_timeout;
   GSubprocess *process;
   GDesktopAppInfo *application;
@@ -532,6 +534,41 @@ taskbar_unmapped (GtkWidget *area, GtkWidget *box)
 }
 
 static void
+apply_pin_geometry (Pin *pin, WnckWindow *window)
+{
+  wnck_window_set_geometry (window, WNCK_WINDOW_GRAVITY_STATIC,
+                            WNCK_WINDOW_CHANGE_X | WNCK_WINDOW_CHANGE_Y
+                            | WNCK_WINDOW_CHANGE_WIDTH | WNCK_WINDOW_CHANGE_HEIGHT,
+                            pin->x, pin->y, pin->width, pin->height);
+}
+
+static const WnckWindowState maximized_axes = WNCK_WINDOW_STATE_MAXIMIZED_HORIZONTALLY
+                                            | WNCK_WINDOW_STATE_MAXIMIZED_VERTICALLY;
+
+static void
+restore_pin_geometry (Pin *pin, WnckWindow *window)
+{
+  pin->launching_until = 0;
+  WnckWindowState state = wnck_window_get_state (window) & maximized_axes;
+  if (!state)
+    {
+      apply_pin_geometry (pin, window);
+      return;
+    }
+
+  /* Xfwm may ignore geometry requests on maximized axes. Wait for its
+   * state notification before moving, then maximize on the new monitor. */
+  pin->geometry_xid = wnck_window_get_xid (window);
+  pin->geometry_maximized = state;
+  if (state == maximized_axes)
+    wnck_window_unmaximize (window);
+  else if (state & WNCK_WINDOW_STATE_MAXIMIZED_HORIZONTALLY)
+    wnck_window_unmaximize_horizontally (window);
+  else
+    wnck_window_unmaximize_vertically (window);
+}
+
+static void
 refresh_pins (GtkWidget *box)
 {
   Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
@@ -549,13 +586,7 @@ refresh_pins (GtkWidget *box)
           : (minimized ? _("Minimized") : "");
       atk_object_set_description (gtk_widget_get_accessible (pin->button), status);
       if (window && pin->launching_until > g_get_monotonic_time ())
-        {
-          pin->launching_until = 0;
-          wnck_window_set_geometry (window, WNCK_WINDOW_GRAVITY_STATIC,
-                                    WNCK_WINDOW_CHANGE_X | WNCK_WINDOW_CHANGE_Y
-                                    | WNCK_WINDOW_CHANGE_WIDTH | WNCK_WINDOW_CHANGE_HEIGHT,
-                                    pin->x, pin->y, pin->width, pin->height);
-        }
+        restore_pin_geometry (pin, window);
     }
 }
 
@@ -598,6 +629,14 @@ pulse_window_pins (GtkWidget *box, WnckWindow *window, gboolean collapsed_only)
 static void
 window_closed (WnckScreen *screen, WnckWindow *window, GtkWidget *box)
 {
+  Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  gulong xid = wnck_window_get_xid (window);
+  for (guint i = 0; i < pins->items->len; i++)
+    {
+      Pin *pin = g_ptr_array_index (pins->items, i);
+      if (pin->geometry_xid == xid)
+        pin->geometry_xid = 0;
+    }
   pulse_window_pins (box, window, TRUE);
   refresh_pins (box);
 }
@@ -608,6 +647,24 @@ window_state_changed (WnckWindow *window, WnckWindowState changed,
 {
   const WnckWindowState attention = WNCK_WINDOW_STATE_DEMANDS_ATTENTION | WNCK_WINDOW_STATE_URGENT;
   Pins *pins = g_object_get_data (G_OBJECT (box), "tasklist-pins");
+  if ((changed & maximized_axes) && !(state & maximized_axes))
+    {
+      gulong xid = wnck_window_get_xid (window);
+      for (guint i = 0; i < pins->items->len; i++)
+        {
+          Pin *pin = g_ptr_array_index (pins->items, i);
+          if (pin->geometry_xid != xid)
+            continue;
+          pin->geometry_xid = 0;
+          apply_pin_geometry (pin, window);
+          if (pin->geometry_maximized == maximized_axes)
+            wnck_window_maximize (window);
+          else if (pin->geometry_maximized & WNCK_WINDOW_STATE_MAXIMIZED_HORIZONTALLY)
+            wnck_window_maximize_horizontally (window);
+          else
+            wnck_window_maximize_vertically (window);
+        }
+    }
   if (pins->signal_events && (state & attention) && !((state ^ changed) & attention))
     pulse_window_pins (box, window, FALSE);
   if (changed & WNCK_WINDOW_STATE_MINIMIZED)

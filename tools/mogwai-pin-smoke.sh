@@ -2,8 +2,8 @@
 # Manual local smoke probe, not CI. Keeps XFCE and autostart state separate.
 set -euo pipefail
 ulimit -c 0
-if [[ $# != 1 || ! -x $1/bin/xfce4-panel ]]; then
-  printf 'Usage: bash %s BUILD_PREFIX\n' "$0" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! -x $1/bin/xfce4-panel || ( $# == 2 && $2 != check-maximized ) ]]; then
+  printf 'Usage: bash %s BUILD_PREFIX [check-maximized]\n' "$0" >&2
   exit 2
 fi
 if [[ ${XFCE_PIN_TEST_ISOLATED:-0} != 1 ]]; then
@@ -12,7 +12,7 @@ if [[ ${XFCE_PIN_TEST_ISOLATED:-0} != 1 ]]; then
   export XDG_RUNTIME_DIR="$stage/runtime" XFCE_PIN_TEST_ISOLATED=1 LC_ALL=C.UTF-8
   mkdir -m 700 "$XDG_RUNTIME_DIR"
   unset SESSION_MANAGER AT_SPI_BUS_ADDRESS NO_AT_BRIDGE
-  exec xvfb-run -a dbus-run-session -- bash "$0" "$1"
+  exec xvfb-run -a dbus-run-session -- bash "$0" "$@"
 fi
 
 panel="$1/bin/xfce4-panel"
@@ -31,6 +31,10 @@ for i in {1..30}; do
   sleep .1
 done
 "$panel" --disable-wm-check &
+if [[ ${2:-} == check-maximized ]]; then
+  /usr/bin/python3 "$(dirname "$0")/mogwai-pin-smoke.py" check-maximized
+  exit
+fi
 /usr/bin/python3 "$(dirname "$0")/mogwai-pin-smoke.py"
 grep -q '^Exec=.*--working-directory=/tmp' "$XDG_CONFIG_HOME"/autostart/xfce-panel-pin-*.desktop
 test "$(stat -c '%a' "$XDG_CONFIG_HOME"/autostart/xfce-panel-pin-*.desktop)" = 600

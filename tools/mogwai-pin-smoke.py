@@ -258,6 +258,74 @@ def window_geometry():
                  if line.endswith(" Panel smoke terminal")), None)
 
 
+def check_maximized_restore():
+    title = "Maximized restore smoke"
+    desktop_id = "launchpanel-maximized-smoke.desktop"
+    desktop_file = Path(os.environ["XDG_DATA_HOME"]) / "applications" / desktop_id
+    desktop_file.parent.mkdir(parents=True, exist_ok=True)
+    desktop_file.write_text(
+        "[Desktop Entry]\nType=Application\nName=Maximized restore smoke\n"
+        f'Exec="{sys.executable}" "{Path(__file__).resolve()}" maximized-window\n'
+        "StartupWMClass=LaunchPanelMaximizedSmoke\n"
+    )
+    click(ADD_BUTTON)
+    dialog = find(ADD_DIALOG, "dialog")
+    fields = fields_in(dialog)
+    fill(fields[0], title)
+    fill(fields[1], desktop_id)
+    click("Restore window position and size", "check box")
+    metrics = sorted((node for node in nodes(dialog) if node.getRoleName() == "spin button"),
+                     key=lambda node: node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).x)
+    assert len(metrics) == 4, metrics
+    wanted = (380, 240, 450, 320)
+    for field, value in zip(metrics, wanted):
+        field.queryValue().currentValue = value
+    click("Save", "push button")
+    assert persisted_geometry(title) == ";".join(map(str, wanted)) + ";"
+    click(title, "push button")
+    find(title, "frame")
+
+    # The window manager must get a chance to process the unmaximize/move/maximize cycle.
+    time.sleep(.6)
+    state = subprocess.check_output(["xprop", "-name", title, "_NET_WM_STATE"], text=True)
+    assert all(f"_NET_WM_STATE_MAXIMIZED_{axis}" in state for axis in ("HORZ", "VERT")), state
+    subprocess.run(["wmctrl", "-r", title, "-b", "remove,maximized_vert,maximized_horz"], check=True)
+    deadline = time.monotonic() + 4
+    while True:
+        info = subprocess.check_output(["wmctrl", "-lG"], text=True)
+        xid, _, x, y, width, height, *_ = next(line.split() for line in info.splitlines()
+                                              if line.endswith(f" {title}"))
+        extents = subprocess.check_output(["xprop", "-id", xid, "_NET_FRAME_EXTENTS"], text=True)
+        left, right, top, bottom = map(int, extents.split("=", 1)[1].split(","))
+        # wmctrl reports client size, and adds the reparenting offset twice.
+        actual = (int(x) - 2 * left, int(y) - 2 * top,
+                  int(width) + left + right, int(height) + top + bottom)
+        if all(abs(a - b) <= 8 for a, b in zip(actual, wanted)):
+            print(f"A maximized window kept its state and restored the pin geometry: {actual}.")
+            break
+        assert time.monotonic() < deadline, (actual, wanted)
+        time.sleep(.1)
+    subprocess.run(["wmctrl", "-c", title], check=True)
+
+
+if sys.argv[1:] == ["maximized-window"]:
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    window = Gtk.Window(title="Maximized restore smoke")
+    window.set_wmclass("launchpanel-maximized-smoke", "LaunchPanelMaximizedSmoke")
+    window.set_default_size(360, 250)
+    window.maximize()
+    window.connect("destroy", Gtk.main_quit)
+    window.show_all()
+    Gtk.main()
+    sys.exit(0)
+
+if sys.argv[1:] == ["check-maximized"]:
+    check_maximized_restore()
+    sys.exit(0)
+
+
 if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     find("Panel smoke terminal", "push button")
     assert persisted_titles() == ["true", "Panel smoke terminal"]
