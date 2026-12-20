@@ -4,11 +4,12 @@
 #endif
 
 #include <errno.h>
+#include <exo/exo.h>
+#include <xfconf/xfconf.h>
 #include <pwd.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <gio/gdesktopappinfo.h>
-#include <glib/gi18n.h>
 #include <glib/gstdio.h>
 #include <libwnck/libwnck.h>
 #include <common/panel-private.h>
@@ -33,7 +34,12 @@ typedef struct
 {
   Pins *pins;
   gchar *id, *title, *target, *cwd, *run_as;
-  gchar *wrapper, *title_pattern, *count_pattern;
+  gchar *wrapper, *arguments, *title_pattern, *count_pattern;
+  gboolean custom_icon;
+  gchar *icon;
+  gint font_size;
+  GtkWidget *image;
+  GIcon *base_icon;
   GRegex *title_regex, *count_regex;
   GArray *workspaces;
   gboolean terminal, keep_open, autostart, link_opened, prevent_close, launchpanel_only;
@@ -182,9 +188,20 @@ run_as_command (Pin *pin, GError **error)
   return g_steal_pointer (&command);
 }
 
+static gboolean
+desktop_with_arguments (Pin *pin)
+{
+  return pin->arguments && !pin->wrapper && !uses_terminal (pin)
+         && !g_path_is_absolute (pin->target) && !is_web (pin->target);
+}
+
 static gchar **
 pin_argv (Pin *pin, const gchar *status_path, GError **error)
 {
+  g_auto (GStrv) extra = NULL;
+  if (pin->arguments && !pin->terminal &&
+      !g_shell_parse_argv (pin->arguments, NULL, &extra, error))
+    return NULL;
   if (pin->wrapper && (uses_terminal (pin) || is_web (pin->target) || !is_local_exec (pin->wrapper)))
     {
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
@@ -199,6 +216,18 @@ pin_argv (Pin *pin, const gchar *status_path, GError **error)
     {
       g_ptr_array_add (argv, g_strdup ("xfce4-terminal"));
       g_ptr_array_add (argv, g_strdup ("--disable-server"));
+      if (pin->font_size)
+        {
+          XfconfChannel *channel = xfconf_channel_get ("xfce4-terminal");
+          g_autofree gchar *name = xfconf_channel_get_string (channel, "/font-name", "Monospace 10");
+          PangoFontDescription *font = pango_font_description_from_string (name);
+          pango_font_description_set_size (font, pin->font_size * PANGO_SCALE);
+          g_autofree gchar *description = pango_font_description_to_string (font);
+          pango_font_description_free (font);
+          g_ptr_array_add (argv, g_strconcat ("--font=", description, NULL));
+        }
+      if (pin->icon)
+        g_ptr_array_add (argv, g_strconcat ("--icon=", pin->icon, NULL));
       g_ptr_array_add (argv, g_strdup ("--dynamic-title-mode=none"));
       if (pin->terminal && pin->keep_open)
         g_ptr_array_add (argv, g_strdup ("--hold"));
@@ -246,6 +275,8 @@ pin_argv (Pin *pin, const gchar *status_path, GError **error)
         g_ptr_array_add (argv, g_strdup ("open"));
       g_ptr_array_add (argv, g_strdup (pin->target));
     }
+  for (guint i = 0; extra && extra[i]; i++)
+    g_ptr_array_add (argv, g_strdup (extra[i]));
   g_ptr_array_add (argv, NULL);
   return (gchar **) g_ptr_array_free (argv, FALSE);
 }
@@ -607,6 +638,19 @@ refresh_pins (GtkWidget *box)
       Pin *pin = g_ptr_array_index (pins->items, i);
       WnckWindow *window = pin_window (pin);
       gboolean minimized = window && wnck_window_is_minimized (window);
+      if (!pin->custom_icon && !pin->terminal)
+        {
+          GdkPixbuf *live = window && !wnck_window_get_icon_is_fallback (window)
+                            ? wnck_window_get_mini_icon (window) : NULL;
+          GtkImage *image = GTK_IMAGE (pin->image);
+          if (live)
+            {
+              if (gtk_image_get_storage_type (image) != GTK_IMAGE_PIXBUF || gtk_image_get_pixbuf (image) != live)
+                gtk_image_set_from_pixbuf (image, live);
+            }
+          else if (gtk_image_get_storage_type (image) != GTK_IMAGE_GICON)
+            gtk_image_set_from_gicon (image, pin->base_icon, GTK_ICON_SIZE_BUTTON);
+        }
       pin->window_xid = window ? wnck_window_get_xid (window) : 0;
       pin->title_available = pin->link_opened || window != NULL;
       update_pin_title (pin);
@@ -734,6 +778,7 @@ watch_window (WnckWindow *window, GtkWidget *box)
 {
   g_signal_connect_object (window, "state-changed", G_CALLBACK (window_state_changed), box, 0);
   g_signal_connect_object (window, "name-changed", G_CALLBACK (window_name_changed), box, 0);
+  g_signal_connect_object (window, "icon-changed", G_CALLBACK (refresh_pins), box, G_CONNECT_SWAPPED);
 }
 
 static void
@@ -820,6 +865,35 @@ launch_finished (GObject *object, GAsyncResult *result, gpointer data)
   g_free (launch);
 }
 
+static void append_exec_argument (GString *exec, const gchar *argument);
+
+/* gtk-launch interprets additional arguments as URIs. Extend a private copy
+ * of the desktop Exec instead, preserving the app's flags and field codes. */
+static GKeyFile *
+desktop_launch_file (Pin *pin, GError **error)
+{
+  g_autoptr (GDesktopAppInfo) app = desktop_app (pin->target);
+  const gchar *path = app ? g_desktop_app_info_get_filename (app) : NULL;
+  g_autoptr (GKeyFile) file = g_key_file_new ();
+  if (!path)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, _("Desktop entry not found."));
+      return NULL;
+    }
+  if (!g_key_file_load_from_file (file, path, G_KEY_FILE_NONE, error))
+    return NULL;
+  g_autofree gchar *command = g_key_file_get_string (file, "Desktop Entry", "Exec", error);
+  g_auto (GStrv) args = NULL;
+  if (!command || !g_shell_parse_argv (pin->arguments, NULL, &args, error))
+    return NULL;
+  g_autoptr (GString) exec = g_string_new (command);
+  for (guint i = 0; args[i]; i++)
+    append_exec_argument (exec, args[i]);
+  g_key_file_set_string (file, "Desktop Entry", "Exec", exec->str);
+  g_key_file_set_boolean (file, "Desktop Entry", "DBusActivatable", FALSE);
+  return g_steal_pointer (&file);
+}
+
 static void
 launch_pin (GtkButton *button, Pin *pin)
 {
@@ -887,7 +961,9 @@ launch_pin (GtkButton *button, Pin *pin)
         started = g_app_info_launch_default_for_uri (pin->target, G_APP_LAUNCH_CONTEXT (context), &error);
       else
         {
-          g_autoptr (GDesktopAppInfo) app = desktop_app (pin->target);
+          g_autoptr (GKeyFile) file = desktop_with_arguments (pin) ? desktop_launch_file (pin, &error) : NULL;
+          g_autoptr (GDesktopAppInfo) app = file ? g_desktop_app_info_new_from_keyfile (file)
+                                                : error ? NULL : desktop_app (pin->target);
           started = app && g_app_info_launch (G_APP_INFO (app), NULL, G_APP_LAUNCH_CONTEXT (context), &error);
         }
     }
@@ -955,13 +1031,31 @@ set_autostart (Pin *pin, gboolean enabled, GError **error)
     {
       g_autoptr (GKeyFile) file = g_key_file_new ();
       g_autoptr (GString) exec = g_string_new (NULL);
-      g_auto (GStrv) argv = pin_argv (pin, NULL, error);
-      if (!argv)
-        return FALSE;
-      for (guint i = 0; argv[i]; i++)
-        append_exec_argument (exec, argv[i]);
+      if (desktop_with_arguments (pin))
+        {
+          g_autoptr (GKeyFile) desktop = desktop_launch_file (pin, error);
+          if (!desktop)
+            return FALSE;
+          g_autofree gchar *line = g_key_file_get_string (desktop, "Desktop Entry", "Exec", NULL);
+          g_string_append (exec, line);
+          g_autofree gchar *cwd = g_key_file_get_string (desktop, "Desktop Entry", "Path", NULL);
+          if (cwd)
+            g_key_file_set_string (file, "Desktop Entry", "Path", cwd);
+          if (g_key_file_get_boolean (desktop, "Desktop Entry", "Terminal", NULL))
+            g_key_file_set_boolean (file, "Desktop Entry", "Terminal", TRUE);
+        }
+      else
+        {
+          g_auto (GStrv) argv = pin_argv (pin, NULL, error);
+          if (!argv)
+            return FALSE;
+          for (guint i = 0; argv[i]; i++)
+            append_exec_argument (exec, argv[i]);
+        }
       g_key_file_set_string (file, "Desktop Entry", "Type", "Application");
       g_key_file_set_string (file, "Desktop Entry", "Name", pin->title);
+      if (pin->icon)
+        g_key_file_set_string (file, "Desktop Entry", "Icon", pin->icon);
       g_key_file_set_string (file, "Desktop Entry", "Exec", exec->str);
       g_key_file_set_string (file, "Desktop Entry", "OnlyShowIn", "XFCE;");
       return save_private (file, path, error);
@@ -985,10 +1079,16 @@ save_pins (Pins *pins)
       g_key_file_set_string (file, pin->id, "title", pin->title);
       g_key_file_set_string (file, pin->id, "target", pin->target);
       g_key_file_set_string (file, pin->id, "cwd", pin->cwd);
+      if (pin->icon)
+        g_key_file_set_string (file, pin->id, "icon", pin->icon);
+      if (pin->font_size)
+        g_key_file_set_integer (file, pin->id, "font-size", pin->font_size);
       if (pin->run_as)
         g_key_file_set_string (file, pin->id, "run-as", pin->run_as);
       if (pin->wrapper)
         g_key_file_set_string (file, pin->id, "launch-wrapper", pin->wrapper);
+      if (pin->arguments)
+        g_key_file_set_string (file, pin->id, "arguments", pin->arguments);
       if (pin->title_pattern)
         g_key_file_set_string (file, pin->id, "title-pattern", pin->title_pattern);
       if (pin->count_pattern)
@@ -1064,6 +1164,9 @@ pin_free (gpointer data)
   g_free (pin->cwd);
   g_free (pin->run_as);
   g_free (pin->wrapper);
+  g_free (pin->arguments);
+  g_free (pin->icon);
+  g_clear_object (&pin->base_icon);
   g_free (pin->title_pattern);
   g_clear_pointer (&pin->title_regex, g_regex_unref);
   g_free (pin->count_pattern);
@@ -1146,6 +1249,7 @@ typedef struct
 {
   Pins *pins;
   Pin *old;
+  GtkWidget *icon, *font_box, *font_size, *arguments;
   GtkWidget *title, *binary, *binary_tools, *binary_tip, *command, *cwd, *wrapper, *enable, *metrics;
   GtkWidget *keep_open, *mode, *startup, *run_as, *pattern, *prevent_close, *launchpanel_only;
   GtkWidget *show_dividers, *collapse_on_mouseout, *signal_events, *workspaces, *count_pattern;
@@ -1190,14 +1294,35 @@ toggle_mode (GtkComboBox *mode, PinDialog *fields)
   gtk_widget_set_visible (fields->binary_tip, !terminal);
   toggle_field (fields->command, terminal);
   toggle_field (fields->cwd, terminal);
+  gtk_widget_set_visible (fields->font_box, terminal);
   gtk_widget_set_sensitive (fields->keep_open, terminal);
   toggle_field (fields->wrapper, !terminal);
+  toggle_field (fields->arguments, !terminal && !(fields->old && is_web (fields->old->target)));
 }
 
 static gboolean
 executable_filter (const GtkFileFilterInfo *info, gpointer data)
 {
   return info->filename && (g_file_test (info->filename, G_FILE_TEST_IS_DIR) || is_local_exec (info->filename));
+}
+
+static void
+choose_icon (GtkButton *button, GtkEntry *field)
+{
+  GtkWidget *dialog = exo_icon_chooser_dialog_new (_("Choose pin icon"),
+      GTK_WINDOW (gtk_widget_get_toplevel (GTK_WIDGET (field))),
+      _("_Cancel"), GTK_RESPONSE_CANCEL, _("_Select"), GTK_RESPONSE_ACCEPT, NULL);
+  gtk_window_set_destroy_with_parent (GTK_WINDOW (dialog), TRUE);
+  const gchar *current = gtk_entry_get_text (field);
+  if (*current)
+    exo_icon_chooser_dialog_set_icon (EXO_ICON_CHOOSER_DIALOG (dialog), current);
+  if (gtk_dialog_run (GTK_DIALOG (dialog)) == GTK_RESPONSE_ACCEPT)
+    {
+      g_autofree gchar *icon = exo_icon_chooser_dialog_get_icon (EXO_ICON_CHOOSER_DIALOG (dialog));
+      if (icon)
+        gtk_entry_set_text (field, icon);
+    }
+  gtk_widget_destroy (dialog);
 }
 
 static void
@@ -1420,6 +1545,16 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   fields->command = entry (GTK_GRID (grid), 3, _("_Command"), old && old->terminal ? old->target : "");
   gtk_entry_set_placeholder_text (GTK_ENTRY (fields->command), _("Leave blank to use the account’s default shell"));
   fields->cwd = entry (GTK_GRID (grid), 4, _("Working _directory"), old && old->terminal ? old->cwd : g_get_home_dir ());
+  fields->font_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  fields->font_size = gtk_spin_button_new_with_range (0, 96, 1);
+  atk_object_set_name (gtk_widget_get_accessible (fields->font_size), _("Font size"));
+  gtk_spin_button_set_value (GTK_SPIN_BUTTON (fields->font_size), old ? old->font_size : 0);
+  gtk_widget_set_tooltip_text (fields->font_size, _("Points. Zero keeps the terminal default."));
+  GtkWidget *font_label = gtk_label_new_with_mnemonic (_("_Font size"));
+  gtk_label_set_mnemonic_widget (GTK_LABEL (font_label), fields->font_size);
+  gtk_container_add (GTK_CONTAINER (fields->font_box), font_label);
+  gtk_container_add (GTK_CONTAINER (fields->font_box), fields->font_size);
+  gtk_grid_attach (GTK_GRID (grid), fields->font_box, 2, 4, 1, 1);
   fields->wrapper = entry (GTK_GRID (grid), 10, _("Launch _wrapper"), old && old->wrapper ? old->wrapper : "");
   gtk_entry_set_placeholder_text (GTK_ENTRY (fields->wrapper), _("Optional absolute executable path"));
   gtk_widget_set_tooltip_text (fields->wrapper, _("Launch this executable instead of the app. The app still supplies the window identity and icon. Not available with Run as."));
@@ -1514,6 +1649,18 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
       gtk_label_set_max_width_chars (GTK_LABEL (add_tip), 58);
       gtk_grid_attach (GTK_GRID (grid), add_tip, 0, 17, 3, 1);
     }
+  gtk_grid_insert_row (GTK_GRID (grid), 2);
+  fields->icon = entry (GTK_GRID (grid), 2, _("Pin _icon"), old && old->icon ? old->icon : "");
+  atk_object_set_name (gtk_widget_get_accessible (fields->icon), _("Pin icon"));
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->icon), _("Automatic (theme name or absolute image path)"));
+  GtkWidget *picker = gtk_button_new_with_label (_("Choose icon…"));
+  g_signal_connect (picker, "clicked", G_CALLBACK (choose_icon), fields->icon);
+  gtk_grid_attach (GTK_GRID (grid), picker, 2, 2, 1, 1);
+  gtk_grid_insert_row (GTK_GRID (grid), 12);
+  fields->arguments = entry (GTK_GRID (grid), 12, _("Arg_uments"), old && old->arguments ? old->arguments : "");
+  atk_object_set_name (gtk_widget_get_accessible (fields->arguments), _("Arguments"));
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->arguments), _("--option \"path with spaces\""));
+  gtk_widget_set_tooltip_text (fields->arguments, _("Passed to the wrapper if set, otherwise to the application. No shell expansion."));
   gtk_widget_show_all (dialog);
   toggle_mode (GTK_COMBO_BOX (mode), fields);
 }
@@ -1537,6 +1684,15 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
       return;
     }
   g_autofree gchar *label = g_strdup (gtk_entry_get_text (GTK_ENTRY (fields->title)));
+  g_autofree gchar *icon = g_strdup (gtk_entry_get_text (GTK_ENTRY (fields->icon)));
+  if (!*g_strstrip (icon))
+    g_clear_pointer (&icon, g_free);
+  else if (g_path_is_absolute (icon) ? !gdk_pixbuf_get_file_info (icon, NULL, NULL)
+                                    : !gtk_icon_theme_has_icon (gtk_icon_theme_get_default (), icon))
+    {
+      show_widget_error (dialog, _("Invalid pin icon"), _("Choose a theme icon or an image file."));
+      return;
+    }
   gboolean terminal = gtk_combo_box_get_active (GTK_COMBO_BOX (fields->mode)) == 1;
   g_autofree gchar *value = g_strdup (gtk_entry_get_text (GTK_ENTRY (terminal ? fields->command : fields->binary)));
   g_autofree gchar *directory = g_strdup (terminal ? gtk_entry_get_text (GTK_ENTRY (fields->cwd)) : "");
@@ -1557,6 +1713,10 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
     g_strstrip (value);
   g_autoptr (GDesktopAppInfo) app = terminal ? NULL : desktop_app (value);
   gboolean legacy_web = old && g_strcmp0 (old->target, value) == 0 && is_web (value);
+  g_autofree gchar *arguments = terminal || legacy_web ? NULL :
+      g_strdup (gtk_entry_get_text (GTK_ENTRY (fields->arguments)));
+  if (arguments && !*g_strstrip (arguments))
+    g_clear_pointer (&arguments, g_free);
   if (terminal && !*label)
     {
       show_widget_error (dialog, _("Terminal title is missing"), _("Enter a title for this terminal pin."));
@@ -1594,7 +1754,8 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
                                   && g_strcmp0 (old->run_as, username) == 0
                                   && g_strcmp0 (old->wrapper, wrapper) == 0 ? g_object_ref (old->process) : NULL;
   Pin next = { .pins = pins, .id = id, .title = label, .target = value, .cwd = directory,
-               .run_as = username, .wrapper = wrapper, .title_pattern = title_pattern, .terminal = terminal,
+               .icon = icon, .font_size = terminal ? gtk_spin_button_get_value_as_int (GTK_SPIN_BUTTON (fields->font_size)) : 0,
+               .run_as = username, .wrapper = wrapper, .arguments = arguments, .title_pattern = title_pattern, .terminal = terminal,
                .keep_open = terminal && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->keep_open)),
                .prevent_close = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->prevent_close)),
                .launchpanel_only = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (fields->launchpanel_only)),
@@ -1616,12 +1777,21 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
                          error ? error->message : _("Use a capture group for the digits, for example \\(([0-9]+)\\)."));
       return;
     }
-  if (username || wrapper)
+  if (desktop_with_arguments (&next))
+    {
+      g_autoptr (GKeyFile) file = desktop_launch_file (&next, &error);
+      if (!file)
+        {
+          show_widget_error (dialog, _("Invalid launch arguments"), error->message);
+          return;
+        }
+    }
+  else if (username || wrapper || arguments)
     {
       g_auto (GStrv) command = pin_argv (&next, NULL, &error);
       if (!command)
         {
-          show_widget_error (dialog, wrapper ? _("Invalid launch wrapper") : _("Invalid Run As settings"), error->message);
+          show_widget_error (dialog, _("Invalid launch settings"), error->message);
           return;
         }
     }
@@ -1654,6 +1824,8 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
   pin->cwd = g_steal_pointer (&directory);
   pin->run_as = g_steal_pointer (&username);
   pin->wrapper = g_steal_pointer (&wrapper);
+  pin->arguments = g_steal_pointer (&arguments);
+  pin->icon = g_steal_pointer (&icon);
   pin->title_pattern = g_steal_pointer (&title_pattern);
   pin->title_regex = g_steal_pointer (&title_regex);
   pin->count_pattern = g_steal_pointer (&count_pattern);
@@ -1773,9 +1945,20 @@ make_button (Pin *pin)
     app = g_app_info_get_default_for_uri_scheme (g_uri_peek_scheme (pin->target));
   else
     app = pin->application ? G_APP_INFO (g_object_ref (pin->application)) : NULL;
-  GIcon *icon = app ? g_app_info_get_icon (app) : NULL;
-  GtkWidget *image = icon ? gtk_image_new_from_gicon (icon, GTK_ICON_SIZE_BUTTON) :
-      gtk_image_new_from_icon_name (pin->terminal ? "utilities-terminal" : "application-x-executable", GTK_ICON_SIZE_BUTTON);
+  if (pin->icon && g_path_is_absolute (pin->icon))
+    {
+      g_autoptr (GFile) file = g_file_new_for_path (pin->icon);
+      if (g_file_test (pin->icon, G_FILE_TEST_IS_REGULAR))
+        pin->base_icon = g_file_icon_new (file);
+    }
+  else if (pin->icon && gtk_icon_theme_has_icon (gtk_icon_theme_get_default (), pin->icon))
+    pin->base_icon = g_themed_icon_new (pin->icon);
+  pin->custom_icon = pin->base_icon != NULL;
+  if (!pin->base_icon && app && g_app_info_get_icon (app))
+    pin->base_icon = g_object_ref (g_app_info_get_icon (app));
+  if (!pin->base_icon)
+    pin->base_icon = g_themed_icon_new (pin->terminal ? "utilities-terminal" : "application-x-executable");
+  pin->image = gtk_image_new_from_gicon (pin->base_icon, GTK_ICON_SIZE_BUTTON);
   GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   pin->button = gtk_button_new ();
   gtk_widget_set_no_show_all (pin->button, TRUE);
@@ -1803,7 +1986,7 @@ make_button (Pin *pin)
   gtk_label_set_ellipsize (GTK_LABEL (pin->label), PANGO_ELLIPSIZE_END);
   gtk_label_set_max_width_chars (GTK_LABEL (pin->label), 16);
   gtk_container_add (GTK_CONTAINER (pin->button), row);
-  gtk_box_pack_start (GTK_BOX (row), image, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (row), pin->image, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (row), pin->title_revealer, FALSE, FALSE, 0);
   pin->count_label = gtk_label_new (NULL);
   gtk_widget_set_margin_start (pin->count_label, 4);
@@ -1982,6 +2165,10 @@ tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist, GtkWidget *hove
           pin->target = g_key_file_get_string (file, order[i], "target", NULL);
           pin->cwd = g_key_file_get_string (file, order[i], "cwd", NULL);
           pin->terminal = g_key_file_get_boolean (file, order[i], "terminal", NULL);
+          pin->icon = g_key_file_get_string (file, order[i], "icon", NULL);
+          pin->font_size = g_key_file_get_integer (file, order[i], "font-size", NULL);
+          if (!pin->terminal || pin->font_size < 0 || pin->font_size > 96)
+            pin->font_size = 0;
           pin->keep_open = pin->terminal && g_key_file_get_boolean (file, order[i], "keep-open", NULL);
           pin->prevent_close = g_key_file_get_boolean (file, order[i], "prevent-close", NULL);
           pin->launchpanel_only = g_key_file_get_boolean (file, order[i], "launchpanel-only", NULL);
@@ -1991,6 +2178,12 @@ tasklist_pins_new (XfcePanelPlugin *plugin, GtkWidget *tasklist, GtkWidget *hove
           if (pin->run_as && !*pin->run_as)
             g_clear_pointer (&pin->run_as, g_free);
           pin->wrapper = g_key_file_get_string (file, order[i], "launch-wrapper", NULL);
+          if (!pin->terminal && pin->target && !is_web (pin->target))
+            {
+              pin->arguments = g_key_file_get_string (file, order[i], "arguments", NULL);
+              if (pin->arguments && !*g_strstrip (pin->arguments))
+                g_clear_pointer (&pin->arguments, g_free);
+            }
           if (pin->wrapper && !*pin->wrapper)
             g_clear_pointer (&pin->wrapper, g_free);
           pin->title_pattern = g_key_file_get_string (file, order[i], "title-pattern", NULL);

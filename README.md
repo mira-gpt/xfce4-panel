@@ -54,7 +54,18 @@ Right-click a running window in Window Buttons and choose **Add to LaunchPanelâ€
 to prefill its title and launcher. Review the fields and save to add the pin.
 
 App pins accept a desktop ID or executable path, with an optional launch
-wrapper. Use a window title pattern to distinguish windows of the same app.
+wrapper. The target identifies the application even when the wrapper starts
+it. **Arguments** are passed to the wrapper if present, otherwise to the
+binary or desktop entry's Exec command. Quote paths containing spaces.
+There is no shell expansion. Leave blank for the original launch behavior.
+Use a window title pattern to distinguish windows of the same app.
+**Pin icon** accepts a theme name or absolute image path. **Choose iconâ€¦**
+opens the Xfce icon picker. Clear the field for automatic icons: direct and
+wrapped apps use the matched window's icon, then the desktop entry's icon,
+then a generic icon.
+Custom icons override both and also apply to terminal windows and login entries.
+**Font size** is per terminal pin, in points (0 inherits the terminal default).
+Changes apply to newly launched terminals; existing shells stay open.
 Terminal pins support a working directory, a command, and keeping the window
 open after the command finishes. Saved window positions and sizes can be
 captured one at a time or for all open pins. Run-as pins use the system's

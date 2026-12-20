@@ -87,7 +87,7 @@ def fill(node, value):
 
 def fields_in(dialog):
     fields = [node for node in nodes(dialog) if node.getRoleName() in {"text", "entry"}
-              and node.name not in {SHOW_WORKSPACES, UNREAD_COUNT_PATTERN}
+              and node.name not in {SHOW_WORKSPACES, UNREAD_COUNT_PATTERN, "Pin icon", "Arguments"}
               and node.getState().contains(pyatspi.STATE_SHOWING)]
     return sorted(fields, key=lambda node: node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).y)
 
@@ -243,13 +243,16 @@ def open_pin_editor(title):
 
 def add_wrapper_pin(title, window_title, pattern):
     wrapper = Path(os.environ["XDG_CONFIG_HOME"]) / (title.replace(" ", "-") + ".sh")
-    wrapper.write_text(f'#!/bin/sh\nexec xfce4-terminal --disable-server --dynamic-title-mode=none --title="{window_title}" --execute /bin/sleep 30\n')
+    wrapper.write_text('#!/bin/sh\nexec xfce4-terminal --disable-server --dynamic-title-mode=none --title="$1" --execute /bin/sleep 30\n')
     wrapper.chmod(0o700)
     click(ADD_BUTTON)
     fields = fields_in(find(ADD_DIALOG, "dialog"))
     assert len(fields) == 5, len(fields)
     for field, value in zip(fields, (title, "xfce4-terminal.desktop", "", str(wrapper), pattern)):
         fill(field, value)
+    fill(find("Arguments"), f'"{window_title}"')
+    if title == "Left app pin":
+        fill(find("Pin icon"), "utilities-terminal")
     click("Save", "push button")
 
 
@@ -275,7 +278,7 @@ def check_maximized_restore():
     fill(fields[0], title)
     fill(fields[1], desktop_id)
     click("Restore window position and size", "check box")
-    metrics = sorted((node for node in nodes(dialog) if node.getRoleName() == "spin button"),
+    metrics = sorted((node for node in nodes(dialog) if node.getRoleName() == "spin button" and node.name != "Font size"),
                      key=lambda node: node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS).x)
     assert len(metrics) == 4, metrics
     wanted = (380, 240, 450, 320)
@@ -440,6 +443,8 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     left_pin = next(pin for pin in config["Pins"]["order"].split(";")
                     if pin and config[pin]["title"] == "Left app pin")
     assert config[left_pin]["workspaces"] == "1,3"
+    assert config[left_pin]["icon"] == "utilities-terminal"
+    assert config[left_pin]["arguments"] == '"Left browser test"'
     assert_visibility("Left app pin", "push button", True)
     assert find("Left app pin", "push button").description == "Only in LaunchPanel"
     assert_visibility("Left browser test", "toggle button", False)
@@ -551,6 +556,22 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
         finally:
             app.terminate()
     print("The running app’s right-click menu prefilled its title and desktop launcher and saved a pin.")
+    entry = desktop_file.with_name("launchpanel-touch.desktop")
+    entry.write_text("[Desktop Entry]\nType=Application\nName=Touch\nExec=/usr/bin/touch --\n")
+    for label, target in (("Bin args", "/usr/bin/touch"), ("ID args", entry.name)):
+        marker = Path(os.environ["XDG_CONFIG_HOME"]) / (label + " %f $USER")
+        click(ADD_BUTTON)
+        fields = fields_in(find(ADD_DIALOG, "dialog"))
+        fill(fields[0], label)
+        fill(fields[1], target)
+        fill(find("Arguments"), f'"{marker}"')
+        click("Save", "push button")
+        click(label, "push button")
+        deadline = time.monotonic() + 3
+        while not marker.exists():
+            assert time.monotonic() < deadline, marker
+            time.sleep(.05)
+    print("Binaries and desktop IDs preserved spaces, literal percent codes and dollar signs.")
     add_terminal_pin("Root shell configuration", "", run_as="root", check_cwd_error=True)
     config = config_file()
     pin_id = next(pin for pin in config["Pins"]["order"].split(";")
@@ -590,6 +611,12 @@ fields = fields_in(dialog)
 assert len(fields) == 5, len(fields)
 for field, value in zip(fields, ("Panel smoke terminal", "pwd; sleep 20", "/tmp")):
     fill(field, value)
+find("Font size", "spin button").queryValue().currentValue = 14
+click("Choose icon…", "push button")
+find("Choose pin icon")
+subprocess.run(["xdotool", "key", "Escape"], check=True)
+time.sleep(.2)
+fill(find("Pin icon"), "utilities-terminal")
 click("Start at login", "check box")
 click("Save", "push button")
 button = find("Panel smoke terminal", "push button")
@@ -654,6 +681,8 @@ click("Capture Position and Size", "push button")
 click("Save", "push button")
 config = config_file()
 terminal_id = config["Pins"]["order"].split(";")[0]
+assert config[terminal_id]["font-size"] == "14"
+assert config[terminal_id]["icon"] == "utilities-terminal"
 snapshot = tuple(int(value) for value in config[terminal_id]["geometry"].split(";") if value)
 assert len(snapshot) == 4 and snapshot[2] > 0 and snapshot[3] > 0, snapshot
 print(f"Window metrics captured and saved: {snapshot}.")
@@ -695,6 +724,7 @@ assert len(fields) == 5, len(fields)
 click("Browse…", "push button")
 find("Select an executable")
 subprocess.run(["xdotool", "key", "ctrl+l", "sleep", ".4", "key", "ctrl+a", "type", "/usr/bin/true"], check=True)
+time.sleep(.5)  # Let GTK finish resolving the typed path before accepting.
 click("Select", "push button")
 deadline = time.monotonic() + 5
 while time.monotonic() < deadline:
