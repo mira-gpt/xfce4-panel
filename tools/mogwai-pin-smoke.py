@@ -437,13 +437,19 @@ if len(sys.argv) > 1 and sys.argv[1] == "check-pin":
     find("Invalid workspace list", "label")
     click("Close", "push button")
     fill(workspace_entry, "1, 3, 1")
+    click("Select icon ▾")
+    subprocess.run(["xdotool", "type", "Left browser test"], check=True)
+    time.sleep(.4)
+    click("Window: Left browser test", "table cell")
     click("Show only in LaunchPanel", "check box")
     click("Save", "push button")
     config = config_file()
     left_pin = next(pin for pin in config["Pins"]["order"].split(";")
                     if pin and config[pin]["title"] == "Left app pin")
     assert config[left_pin]["workspaces"] == "1,3"
-    assert config[left_pin]["icon"] == "utilities-terminal"
+    snapshot = Path(config[left_pin]["icon"])
+    assert snapshot.parent == Path(os.environ["XDG_DATA_HOME"]) / "launchpanel" / "icons"
+    assert snapshot.read_bytes().startswith(b"\x89PNG")
     assert config[left_pin]["arguments"] == '"Left browser test"'
     assert_visibility("Left app pin", "push button", True)
     assert find("Left app pin", "push button").description == "Only in LaunchPanel"
@@ -612,6 +618,11 @@ assert len(fields) == 5, len(fields)
 for field, value in zip(fields, ("Panel smoke terminal", "pwd; sleep 20", "/tmp")):
     fill(field, value)
 find("Font size", "spin button").queryValue().currentValue = 14
+click("Select icon ▾")
+subprocess.run(["xdotool", "type", "utilities-terminal"], check=True)
+time.sleep(.4)
+click("utilities-terminal", "table cell")
+assert find("Pin icon").queryText().getText(0, -1) == "utilities-terminal"
 click("Choose icon…", "push button")
 find("Choose pin icon")
 subprocess.run(["xdotool", "key", "Escape"], check=True)

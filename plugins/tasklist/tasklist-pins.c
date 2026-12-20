@@ -1250,6 +1250,7 @@ typedef struct
   Pins *pins;
   Pin *old;
   GtkWidget *icon, *font_box, *font_size, *arguments;
+  GdkPixbuf *window_icon;
   GtkWidget *title, *binary, *binary_tools, *binary_tip, *command, *cwd, *wrapper, *enable, *metrics;
   GtkWidget *keep_open, *mode, *startup, *run_as, *pattern, *prevent_close, *launchpanel_only;
   GtkWidget *show_dividers, *collapse_on_mouseout, *signal_events, *workspaces, *count_pattern;
@@ -1264,6 +1265,7 @@ static void
 pin_dialog_free (gpointer data)
 {
   PinDialog *fields = data;
+  g_clear_object (&fields->window_icon);
   g_array_unref (fields->captured);
   g_free (fields);
 }
@@ -1323,6 +1325,120 @@ choose_icon (GtkButton *button, GtkEntry *field)
         gtk_entry_set_text (field, icon);
     }
   gtk_widget_destroy (dialog);
+}
+
+enum { ICON_IMAGE, ICON_LABEL, ICON_VALUE };
+
+static void
+icon_edited (GtkEntry *entry, PinDialog *fields)
+{
+  g_clear_object (&fields->window_icon);
+  const gchar *text = gtk_entry_get_text (entry);
+  if (gtk_icon_theme_has_icon (gtk_icon_theme_get_default (), text))
+    gtk_entry_set_icon_from_icon_name (entry, GTK_ENTRY_ICON_PRIMARY, text);
+  else
+    gtk_entry_set_icon_from_icon_name (entry, GTK_ENTRY_ICON_PRIMARY, NULL);
+}
+
+static void
+select_icon (GtkTreeView *view, GtkTreePath *path, GtkTreeViewColumn *column, PinDialog *fields)
+{
+  GtkTreeModel *model = gtk_tree_view_get_model (view);
+  GtkTreeIter iter;
+  if (!gtk_tree_model_get_iter (model, &iter, path))
+    return;
+  g_autofree gchar *value = NULL;
+  g_autoptr (GIcon) image = NULL;
+  gtk_tree_model_get (model, &iter, ICON_VALUE, &value, ICON_IMAGE, &image, -1);
+  GtkEntry *entry = GTK_ENTRY (fields->icon);
+  gtk_entry_set_text (entry, value);
+  if (GDK_IS_PIXBUF (image))
+    {
+      g_set_object (&fields->window_icon, GDK_PIXBUF (image));
+      g_autoptr (GdkPixbuf) preview = gdk_pixbuf_scale_simple (fields->window_icon, 16, 16, GDK_INTERP_BILINEAR);
+      gtk_entry_set_icon_from_pixbuf (entry, GTK_ENTRY_ICON_PRIMARY, preview);
+    }
+  gtk_popover_popdown (GTK_POPOVER (gtk_widget_get_ancestor (GTK_WIDGET (view), GTK_TYPE_POPOVER)));
+}
+
+static gboolean
+icon_matches (GtkTreeModel *model, GtkTreeIter *iter, gpointer data)
+{
+  const gchar *query = gtk_entry_get_text (GTK_ENTRY (data));
+  if (!*query)
+    return TRUE;
+  g_autofree gchar *label = NULL;
+  gtk_tree_model_get (model, iter, ICON_LABEL, &label, -1);
+  g_autofree gchar *haystack = g_utf8_casefold (label, -1);
+  g_autofree gchar *needle = g_utf8_casefold (query, -1);
+  return g_strstr_len (haystack, -1, needle) != NULL;
+}
+
+static void
+populate_icons (GtkPopover *popup, GtkListStore *store)
+{
+  WnckScreen *screen = panel_wnck_screen_get (panel_screen_get_number (gtk_widget_get_screen (GTK_WIDGET (popup))));
+  gtk_list_store_clear (store);
+  gtk_list_store_insert_with_values (store, NULL, -1, ICON_LABEL, _("Automatic"), ICON_VALUE, "", -1);
+  for (GList *it = screen ? wnck_screen_get_windows (screen) : NULL; it; it = it->next)
+    {
+      WnckWindow *window = it->data;
+      if (wnck_window_is_skip_tasklist (window) || wnck_window_get_icon_is_fallback (window))
+        continue;
+      GdkPixbuf *pixbuf = wnck_window_get_icon (window);
+      if (!pixbuf)
+        continue;
+      g_autofree gchar *label = g_strdup_printf (_("Window: %s"), wnck_window_get_name (window));
+      gtk_list_store_insert_with_values (store, NULL, -1, ICON_IMAGE, pixbuf, ICON_LABEL, label, ICON_VALUE, label, -1);
+    }
+  GList *names = gtk_icon_theme_list_icons (gtk_icon_theme_get_default (), NULL);
+  names = g_list_sort (names, (GCompareFunc) g_ascii_strcasecmp);
+  for (GList *it = names; it; it = it->next)
+    {
+      g_autoptr (GIcon) image = g_themed_icon_new (it->data);
+      gtk_list_store_insert_with_values (store, NULL, -1, ICON_IMAGE, image, ICON_LABEL, it->data, ICON_VALUE, it->data, -1);
+    }
+  g_list_free_full (names, g_free);
+}
+
+static GtkWidget *
+icon_menu (PinDialog *fields)
+{
+  GtkWidget *button = gtk_menu_button_new ();
+  gtk_button_set_label (GTK_BUTTON (button), _("Select icon ▾"));
+  GtkWidget *popup = gtk_popover_new (button);
+  gtk_menu_button_set_popover (GTK_MENU_BUTTON (button), popup);
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+  GtkWidget *search = gtk_search_entry_new ();
+  gtk_entry_set_placeholder_text (GTK_ENTRY (search), _("Search icons"));
+  gtk_container_add (GTK_CONTAINER (popup), box);
+  gtk_box_pack_start (GTK_BOX (box), search, FALSE, FALSE, 0);
+  GtkWidget *scroll = gtk_scrolled_window_new (NULL, NULL);
+  gtk_widget_set_size_request (scroll, 280, 240);
+  gtk_box_pack_start (GTK_BOX (box), scroll, TRUE, TRUE, 0);
+  g_autoptr (GtkListStore) store = gtk_list_store_new (3, G_TYPE_ICON, G_TYPE_STRING, G_TYPE_STRING);
+  g_signal_connect_object (popup, "show", G_CALLBACK (populate_icons), store, 0);
+  g_signal_connect_object (popup, "hide", G_CALLBACK (gtk_list_store_clear), store, G_CONNECT_SWAPPED);
+  g_autoptr (GtkTreeModel) filtered = gtk_tree_model_filter_new (GTK_TREE_MODEL (store), NULL);
+  gtk_tree_model_filter_set_visible_func (GTK_TREE_MODEL_FILTER (filtered), icon_matches, search, NULL);
+  g_signal_connect_object (search, "search-changed", G_CALLBACK (gtk_tree_model_filter_refilter), filtered, G_CONNECT_SWAPPED);
+  GtkWidget *view = gtk_tree_view_new_with_model (filtered);
+  gtk_tree_view_set_headers_visible (GTK_TREE_VIEW (view), FALSE);
+  gtk_tree_view_set_activate_on_single_click (GTK_TREE_VIEW (view), TRUE);
+  GtkCellRenderer *image = gtk_cell_renderer_pixbuf_new ();
+  GtkCellRenderer *label = gtk_cell_renderer_text_new ();
+  gtk_cell_renderer_set_fixed_size (image, 36, 36);
+  g_object_set (label, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+  GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes ("", image, "gicon", ICON_IMAGE, NULL);
+  gtk_tree_view_column_pack_start (col, label, TRUE);
+  gtk_tree_view_column_add_attribute (col, label, "text", ICON_LABEL);
+  gtk_tree_view_column_set_sizing (col, GTK_TREE_VIEW_COLUMN_FIXED);
+  gtk_tree_view_append_column (GTK_TREE_VIEW (view), col);
+  gtk_tree_view_set_fixed_height_mode (GTK_TREE_VIEW (view), TRUE);
+  gtk_container_add (GTK_CONTAINER (scroll), view);
+  g_signal_connect (view, "row-activated", G_CALLBACK (select_icon), fields);
+  gtk_widget_show_all (box);
+  return button;
 }
 
 static void
@@ -1652,7 +1768,17 @@ edit_pin (Pins *pins, Pin *old, const Pin *suggestion)
   gtk_grid_insert_row (GTK_GRID (grid), 2);
   fields->icon = entry (GTK_GRID (grid), 2, _("Pin _icon"), old && old->icon ? old->icon : "");
   atk_object_set_name (gtk_widget_get_accessible (fields->icon), _("Pin icon"));
-  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->icon), _("Automatic (theme name or absolute image path)"));
+  gtk_entry_set_placeholder_text (GTK_ENTRY (fields->icon), _("Automatic or path"));
+  g_signal_connect (fields->icon, "changed", G_CALLBACK (icon_edited), fields);
+  icon_edited (GTK_ENTRY (fields->icon), fields);
+  GtkWidget *icons = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_box_set_homogeneous (GTK_BOX (icons), TRUE);
+  g_object_ref (fields->icon);
+  gtk_container_remove (GTK_CONTAINER (grid), fields->icon);
+  gtk_box_pack_start (GTK_BOX (icons), fields->icon, TRUE, TRUE, 0);
+  g_object_unref (fields->icon);
+  gtk_box_pack_start (GTK_BOX (icons), icon_menu (fields), TRUE, TRUE, 0);
+  gtk_grid_attach (GTK_GRID (grid), icons, 1, 2, 1, 1);
   GtkWidget *picker = gtk_button_new_with_label (_("Choose icon…"));
   g_signal_connect (picker, "clicked", G_CALLBACK (choose_icon), fields->icon);
   gtk_grid_attach (GTK_GRID (grid), picker, 2, 2, 1, 1);
@@ -1687,8 +1813,8 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
   g_autofree gchar *icon = g_strdup (gtk_entry_get_text (GTK_ENTRY (fields->icon)));
   if (!*g_strstrip (icon))
     g_clear_pointer (&icon, g_free);
-  else if (g_path_is_absolute (icon) ? !gdk_pixbuf_get_file_info (icon, NULL, NULL)
-                                    : !gtk_icon_theme_has_icon (gtk_icon_theme_get_default (), icon))
+  else if (!fields->window_icon && (g_path_is_absolute (icon) ? !gdk_pixbuf_get_file_info (icon, NULL, NULL)
+                                    : !gtk_icon_theme_has_icon (gtk_icon_theme_get_default (), icon)))
     {
       show_widget_error (dialog, _("Invalid pin icon"), _("Choose a theme icon or an image file."));
       return;
@@ -1792,6 +1918,25 @@ edit_pin_response (GtkDialog *source, gint response, PinDialog *fields)
       if (!command)
         {
           show_widget_error (dialog, _("Invalid launch settings"), error->message);
+          return;
+        }
+    }
+  if (fields->window_icon)
+    {
+      g_autofree gchar *png = NULL;
+      gsize length = 0;
+      g_autofree gchar *dir = g_build_filename (g_get_user_data_dir (), "launchpanel", "icons", NULL);
+      if (g_mkdir_with_parents (dir, 0700) || !gdk_pixbuf_save_to_buffer (fields->window_icon, &png, &length, "png", &error, NULL))
+        {
+          show_widget_error (dialog, _("Cannot save window icon"), error ? error->message : g_strerror (errno));
+          return;
+        }
+      g_autofree gchar *hash = g_compute_checksum_for_data (G_CHECKSUM_SHA256, (guchar *) png, length);
+      g_free (icon);
+      next.icon = icon = g_strdup_printf ("%s/%s.png", dir, hash);
+      if (!g_file_set_contents (icon, png, length, &error))
+        {
+          show_widget_error (dialog, _("Cannot save window icon"), error->message);
           return;
         }
     }

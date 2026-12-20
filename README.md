@@ -59,7 +59,10 @@ it. **Arguments** are passed to the wrapper if present, otherwise to the
 binary or desktop entry's Exec command. Quote paths containing spaces.
 There is no shell expansion. Leave blank for the original launch behavior.
 Use a window title pattern to distinguish windows of the same app.
-**Pin icon** accepts a theme name or absolute image path. **Choose icon…**
+**Pin icon** accepts a theme name or absolute image path. **Select icon ▾**
+searches open window icons first, then all icons in the current theme.
+Selecting a window and saving the pin stores its icon as a PNG under
+`$XDG_DATA_HOME/launchpanel/icons` so it survives closing the app. **Choose icon…**
 opens the Xfce icon picker. Clear the field for automatic icons: direct and
 wrapped apps use the matched window's icon, then the desktop entry's icon,
 then a generic icon.
